@@ -8,6 +8,7 @@
     "start": "node server.ts",
     "build": "vite build && esbuild worker.ts --bundle --format=esm --platform=browser --conditions=workerd,worker,browser --outfile=dist/_worker.js",
     "build:pages": "npm run build",
+    "build:exe": "npm run build && npm --prefix desktop install && npm --prefix desktop run dist:win",
     "deploy:cloudflare": "npm run build && npx wrangler deploy",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",

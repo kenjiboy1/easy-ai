@@ -1435,15 +1435,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <EasyMark size={36} />
                     <div>
                       <p className="text-sm font-semibold text-[#1A1917] dark:text-[#F4F3EF]">
-                        EasyAI Web & Desktop Workspace
+                        {(window as unknown as { easyDesktop?: { isDesktop?: boolean } }).easyDesktop?.isDesktop
+                          ? 'EasyAI Windows Desktop (Active)'
+                          : 'EasyAI Web & Desktop Workspace'}
                       </p>
                       <p className="text-xs text-[#6E6A63] dark:text-[#8B8F9A]">
-                        macOS · Windows · Linux · Mobile Browser
+                        Windows (.exe) · macOS · Linux · Mobile Browser
                       </p>
                     </div>
                   </div>
                   <p className="text-xs text-[#6E6A63] dark:text-[#8B8F9A] leading-relaxed">
-                    Use your browser&apos;s &ldquo;Install App&rdquo; or &ldquo;Add to Dock&rdquo; option to launch EasyAI as a standalone window with keyboard shortcuts (`Ctrl+,` for Settings).
+                    {(window as unknown as { easyDesktop?: { isDesktop?: boolean } }).easyDesktop?.isDesktop
+                      ? 'You are running the native EasyAI Desktop app with full parity to the web workspace—including Artifacts, ZIP workflows, and keyboard shortcuts (Ctrl+, for Settings).'
+                      : 'Build a standalone Windows .exe (Portable + Installer) with identical features by running build-windows-exe.bat from the downloaded project folder, or use your browser’s “Install App” option.'}
                   </p>
                 </div>
               </div>

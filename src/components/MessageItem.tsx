@@ -103,10 +103,28 @@ interface MessageItemProps {
   activeArtifactKey: string | null;
   isStreaming: boolean;
   isLastAssistant: boolean;
+  isLimitReached?: boolean;
   onSelectArtifact: (artifact: ArtifactItem) => void;
   onRegenerate?: () => void;
   onEditUserMessage?: (messageId: string, newContent: string) => void;
 }
+
+const ThinkingWaveBars: React.FC = () => (
+  <span className="inline-flex items-end gap-[2.5px] h-3.5 shrink-0" aria-hidden="true">
+    <span
+      className="w-[2.5px] h-full rounded-full bg-[#2563EB] dark:bg-[#38BDF8] easyai-wave-bar"
+      style={{ animationDelay: '0ms' }}
+    />
+    <span
+      className="w-[2.5px] h-full rounded-full bg-[#2563EB] dark:bg-[#38BDF8] easyai-wave-bar"
+      style={{ animationDelay: '180ms' }}
+    />
+    <span
+      className="w-[2.5px] h-full rounded-full bg-[#2563EB] dark:bg-[#38BDF8] easyai-wave-bar"
+      style={{ animationDelay: '360ms' }}
+    />
+  </span>
+);
 
 export const MessageItem: React.FC<MessageItemProps> = ({
   message,
@@ -114,6 +132,7 @@ export const MessageItem: React.FC<MessageItemProps> = ({
   activeArtifactKey,
   isStreaming,
   isLastAssistant,
+  isLimitReached = false,
   onSelectArtifact,
   onRegenerate,
   onEditUserMessage,
@@ -250,11 +269,18 @@ export const MessageItem: React.FC<MessageItemProps> = ({
 
   // Assistant Message
   const segments = parseMessageSegments(message, versionLookup);
+  const isActivelyThinking = isStreaming && !message.content;
 
   return (
     <div className="group flex items-start gap-3.5 md:gap-4">
-      <div className="mt-1 shrink-0">
-        <EasyMark size={24} />
+      <div className="relative mt-1 shrink-0 w-7 h-7 flex items-center justify-center">
+        {isStreaming && (
+          <span
+            aria-hidden="true"
+            className="absolute inset-0 rounded-full border-2 border-[#2563EB]/25 dark:border-[#38BDF8]/25 border-t-[#2563EB] dark:border-t-[#38BDF8] easyai-ring-spin"
+          />
+        )}
+        <EasyMark size={22} />
       </div>
 
       <div className="min-w-0 flex-1 space-y-3">
@@ -272,13 +298,16 @@ export const MessageItem: React.FC<MessageItemProps> = ({
                 ) : (
                   <ChevronRight className="w-3.5 h-3.5" />
                 )}
-                <span>Thinking process</span>
+                {isActivelyThinking && <ThinkingWaveBars />}
+                <span className={isActivelyThinking ? 'easyai-shimmer-text font-semibold' : ''}>
+                  {isActivelyThinking ? 'Thinking…' : 'Thinking process'}
+                </span>
               </span>
               <span className="font-mono-tabular text-[11px] opacity-80">
                 {message.thinking.length} chars
               </span>
             </button>
-            {thinkingOpen && (
+            {(thinkingOpen || isActivelyThinking) && (
               <div className="px-3.5 pb-3 pt-1 border-t border-[#1A1917]/8 dark:border-[#FFFFFF]/8 text-[13.5px] leading-relaxed text-[#57534E] dark:text-[#B8BCC6] whitespace-pre-wrap">
                 {message.thinking}
               </div>
@@ -288,8 +317,9 @@ export const MessageItem: React.FC<MessageItemProps> = ({
 
         {/* Loading indicator before first token */}
         {isStreaming && !message.content && !message.thinking && (
-          <div className="py-1.5 text-sm text-[#6E6A63] dark:text-[#8B8F9A]">
-            Thinking…
+          <div className="inline-flex items-center gap-2.5 py-1.5 text-sm font-medium text-[#6E6A63] dark:text-[#9CA3AF]">
+            <ThinkingWaveBars />
+            <span className="easyai-shimmer-text">Thinking…</span>
           </div>
         )}
 
@@ -349,6 +379,12 @@ export const MessageItem: React.FC<MessageItemProps> = ({
                 </button>
               );
             })}
+            {isStreaming && message.content && !message.isError && (
+              <div className="inline-flex items-center gap-2 pt-0.5 text-xs text-[#6E6A63] dark:text-[#8B8F9A]">
+                <ThinkingWaveBars />
+                <span className="easyai-shimmer-text font-medium">Answering…</span>
+              </div>
+            )}
           </div>
         )}
 
@@ -386,7 +422,7 @@ export const MessageItem: React.FC<MessageItemProps> = ({
               {copied ? <Check className="w-3.5 h-3.5 text-[#15803D] dark:text-[#4ADE80]" /> : <Copy className="w-3.5 h-3.5" />}
               <span>{copied ? 'Copied' : 'Copy'}</span>
             </button>
-            {isLastAssistant && onRegenerate && (
+            {isLastAssistant && onRegenerate && !isLimitReached && (
               <button
                 type="button"
                 onClick={onRegenerate}

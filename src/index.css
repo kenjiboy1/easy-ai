@@ -200,6 +200,57 @@
   border-color: rgba(244, 243, 239, 0.1);
 }
 
+/* Animated thinking & answering indicators */
+@keyframes easyai-bar-wave {
+  0%, 100% {
+    transform: scaleY(0.35);
+    opacity: 0.45;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+@keyframes easyai-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes easyai-spin-slow {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.easyai-wave-bar {
+  transform-origin: center bottom;
+  animation: easyai-bar-wave 1.05s ease-in-out infinite;
+}
+
+.easyai-shimmer-text {
+  background-image: linear-gradient(
+    90deg,
+    currentColor 0%,
+    #2563eb 45%,
+    #38bdf8 55%,
+    currentColor 100%
+  );
+  background-size: 200% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: easyai-shimmer 2.1s linear infinite;
+}
+
+.easyai-ring-spin {
+  animation: easyai-spin-slow 1.35s linear infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

@@ -20,6 +20,7 @@ export interface UserAccount {
   id: string;
   name: string;
   email: string;
+  role?: 'admin' | 'user';
   plan: SubscriptionPlanId;
   billingCycle: 'monthly' | 'annual';
   createdAt: number;

@@ -39,13 +39,13 @@ import {
 } from './types/chat';
 import { collectConversationArtifacts } from './utils/artifacts';
 import {
-  DEFAULT_USAGE,
   exportConversationToMarkdown,
   loadConversations,
   loadCurrentAccount,
   loadPreferences,
   loadProjects,
   loadUsage,
+  PLAN_CATALOG,
   resetUsageStorage,
   saveConversations,
   saveCurrentAccount,
@@ -563,8 +563,22 @@ export default function App() {
     [preferences.privacy.autoGenerateTitles]
   );
 
+  const currentPlanInfo = PLAN_CATALOG[account?.plan ?? 'free'];
+  const isOverTokenLimit = Boolean(
+    account &&
+      account.role !== 'admin' &&
+      usage.totalTokens >= currentPlanInfo.monthlyTokenLimit
+  );
+  const limitExceededMessage = isOverTokenLimit
+    ? `You've used ${usage.totalTokens.toLocaleString()} / ${currentPlanInfo.monthlyTokenLimit.toLocaleString()} tokens on ${currentPlanInfo.name}. Upgrade your plan to continue.`
+    : null;
+
   const handleSend = useCallback(
     async (overridePrompt?: string) => {
+      if (isOverTokenLimit) {
+        setSettingsModalTab('billing');
+        return;
+      }
       const text = (overridePrompt ?? input).trim();
       if (!text && attachments.length === 0) return;
       if (streamingConvId) return;
@@ -637,6 +651,7 @@ export default function App() {
       }
     },
     [
+      isOverTokenLimit,
       input,
       attachments,
       streamingConvId,
@@ -655,6 +670,10 @@ export default function App() {
   }, []);
 
   const handleRegenerate = useCallback(async () => {
+    if (isOverTokenLimit) {
+      setSettingsModalTab('billing');
+      return;
+    }
     if (!activeConversation || streamingConvId) return;
     const msgs = activeConversation.messages;
     if (msgs.length === 0) return;
@@ -688,10 +707,14 @@ export default function App() {
       style,
       activeProject
     );
-  }, [activeConversation, streamingConvId, preset, style, activeProject, streamResponse]);
+  }, [isOverTokenLimit, activeConversation, streamingConvId, preset, style, activeProject, streamResponse]);
 
   const handleEditUserMessage = useCallback(
     async (messageId: string, newContent: string) => {
+      if (isOverTokenLimit) {
+        setSettingsModalTab('billing');
+        return;
+      }
       if (!activeConversation || streamingConvId) return;
       const idx = activeConversation.messages.findIndex((m) => m.id === messageId);
       if (idx === -1) return;
@@ -726,7 +749,7 @@ export default function App() {
         activeProject
       );
     },
-    [activeConversation, streamingConvId, preset, style, activeProject, streamResponse]
+    [isOverTokenLimit, activeConversation, streamingConvId, preset, style, activeProject, streamResponse]
   );
 
   const handleDeleteConversation = useCallback(
@@ -1046,6 +1069,8 @@ export default function App() {
                   webSearch={webSearch}
                   onWebSearchChange={setWebSearch}
                   isStreaming={Boolean(streamingConvId)}
+                  limitExceededMessage={limitExceededMessage}
+                  onOpenBilling={() => setSettingsModalTab('billing')}
                   onSubmit={() => handleSend()}
                   onStop={handleStop}
                 />
@@ -1056,8 +1081,9 @@ export default function App() {
                     <button
                       key={item.title}
                       type="button"
+                      disabled={isOverTokenLimit}
                       onClick={() => handleSend(item.prompt)}
-                      className="p-3.5 rounded-xl border border-[#1A1917]/10 dark:border-[#FFFFFF]/10 bg-[#FFFFFF]/70 dark:bg-[#111317] hover:bg-[#FFFFFF] dark:hover:bg-[#181B21] hover:border-[#1A1917]/20 dark:hover:border-[#FFFFFF]/20 text-left transition-colors cursor-pointer"
+                      className="p-3.5 rounded-xl border border-[#1A1917]/10 dark:border-[#FFFFFF]/10 bg-[#FFFFFF]/70 dark:bg-[#111317] hover:bg-[#FFFFFF] dark:hover:bg-[#181B21] hover:border-[#1A1917]/20 dark:hover:border-[#FFFFFF]/20 text-left transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <p className="text-sm font-medium text-[#1A1917] dark:text-[#F4F3EF]">
                         {item.title}
@@ -1085,9 +1111,10 @@ export default function App() {
                         streamingConvId === activeConversation.id && msg.id === lastAssistantId
                       }
                       isLastAssistant={msg.id === lastAssistantId}
+                      isLimitReached={isOverTokenLimit}
                       onSelectArtifact={handleSelectArtifact}
                       onRegenerate={handleRegenerate}
-                      onEditUserMessage={handleEditUserMessage}
+                      onEditUserMessage={isOverTokenLimit ? undefined : handleEditUserMessage}
                     />
                   ))}
                   <div ref={messagesEndRef} />
@@ -1112,6 +1139,8 @@ export default function App() {
                     webSearch={webSearch}
                     onWebSearchChange={setWebSearch}
                     isStreaming={streamingConvId === activeConversation.id}
+                    limitExceededMessage={limitExceededMessage}
+                    onOpenBilling={() => setSettingsModalTab('billing')}
                     onSubmit={() => handleSend()}
                     onStop={handleStop}
                     placeholder="Reply to EasyAI…"

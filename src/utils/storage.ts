@@ -264,14 +264,31 @@ function simpleHash(input: string): string {
   return (h >>> 0).toString(36);
 }
 
+const SEEDED_ADMIN_ACCOUNT: StoredCredentialAccount = {
+  id: 'usr_admin',
+  name: 'EasyAI Admin',
+  email: 'admin@easyai.app',
+  role: 'admin',
+  plan: 'max',
+  billingCycle: 'monthly',
+  createdAt: 1735689600000,
+  passwordHash: 'vpbbnu',
+};
+
 function loadAccountsDb(): StoredCredentialAccount[] {
   try {
     const raw = localStorage.getItem(ACCOUNTS_DB_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    const parsed = raw ? JSON.parse(raw) : [];
+    const list: StoredCredentialAccount[] = Array.isArray(parsed) ? parsed : [];
+    const hasAdmin = list.some((a) => a.email === SEEDED_ADMIN_ACCOUNT.email);
+    if (!hasAdmin) {
+      const withAdmin = [SEEDED_ADMIN_ACCOUNT, ...list];
+      saveAccountsDb(withAdmin);
+      return withAdmin;
+    }
+    return list;
   } catch {
-    return [];
+    return [SEEDED_ADMIN_ACCOUNT];
   }
 }
 
@@ -303,6 +320,7 @@ export function registerAccount(name: string, email: string, password: string): 
     id: `usr_${Date.now()}`,
     name: cleanName,
     email: cleanEmail,
+    role: 'user',
     plan: 'free',
     billingCycle: 'monthly',
     createdAt: Date.now(),

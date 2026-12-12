@@ -167,7 +167,9 @@ function toGeminiContents(messages: IncomingMessage[]) {
 
 function getAiClient(env: Env): GoogleGenAI {
   if (!env.GEMINI_API_KEY) {
-    throw new Error('GEMINI_API_KEY is not configured in Cloudflare Worker secrets.');
+    throw new Error(
+      'GEMINI_API_KEY is not set in Cloudflare. Open your Cloudflare project > Settings > Variables and Secrets, add GEMINI_API_KEY (for both Production and Preview), and redeploy.'
+    );
   }
   return new GoogleGenAI({ apiKey: env.GEMINI_API_KEY });
 }

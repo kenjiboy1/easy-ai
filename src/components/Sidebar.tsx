@@ -474,14 +474,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
           className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[#EAE6DC]/70 dark:hover:bg-[#1E2026] transition-colors cursor-pointer"
         >
           <div className="flex items-center justify-between text-[11.5px] mb-1.5">
-            <span className="font-medium text-[#4A4741] dark:text-[#C5C7CE]">Tokens used</span>
-            <span className="font-mono-tabular text-[#6E6A63] dark:text-[#8B8F9A]">
+            <span className="font-medium text-[#4A4741] dark:text-[#C5C7CE]">
+              {account?.role === 'admin' ? 'Tokens used (Admin)' : 'Tokens used'}
+            </span>
+            <span
+              className={`font-mono-tabular ${
+                account?.role !== 'admin' && usage.totalTokens >= currentPlan.monthlyTokenLimit
+                  ? 'text-[#DC2626] dark:text-[#FCA5A5] font-medium'
+                  : 'text-[#6E6A63] dark:text-[#8B8F9A]'
+              }`}
+            >
               {usage.totalTokens.toLocaleString()} / {(currentPlan.monthlyTokenLimit / 1000).toLocaleString()}k
             </span>
           </div>
           <div className="w-full h-1.5 rounded-full bg-[#1A1917]/10 dark:bg-[#FFFFFF]/10 overflow-hidden">
             <div
-              className="h-full rounded-full bg-gradient-to-r from-[#2563EB] to-[#06B6D4] transition-all"
+              className={`h-full rounded-full transition-all ${
+                account?.role !== 'admin' && usage.totalTokens >= currentPlan.monthlyTokenLimit
+                  ? 'bg-[#DC2626]'
+                  : 'bg-gradient-to-r from-[#2563EB] to-[#06B6D4]'
+              }`}
               style={{ width: `${Math.max(2, tokenPct)}%` }}
             />
           </div>
@@ -632,7 +644,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 {displayName}
               </p>
               <p className="text-[11px] text-[#6E6A63] dark:text-[#8B8F9A] truncate">
-                {currentPlan.name.replace('EasyAI ', '')} plan
+                {currentPlan.name.replace('EasyAI ', '')} plan{account?.role === 'admin' ? ' · Admin' : ''}
               </p>
             </div>
             <ChevronUp className="w-3.5 h-3.5 text-[#6E6A63] dark:text-[#8B8F9A] shrink-0" />

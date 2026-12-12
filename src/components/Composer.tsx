@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUp,
   Brain,
   ChevronDown,
@@ -48,6 +49,8 @@ interface ComposerProps {
   webSearch: boolean;
   onWebSearchChange: (val: boolean) => void;
   isStreaming: boolean;
+  limitExceededMessage?: string | null;
+  onOpenBilling?: () => void;
   onSubmit: () => void;
   onStop: () => void;
   placeholder?: string;
@@ -68,6 +71,8 @@ export const Composer: React.FC<ComposerProps> = ({
   webSearch,
   onWebSearchChange,
   isStreaming,
+  limitExceededMessage = null,
+  onOpenBilling,
   onSubmit,
   onStop,
   placeholder = 'How can EasyAI help you today?',
@@ -76,7 +81,8 @@ export const Composer: React.FC<ComposerProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [dragging, setDragging] = useState(false);
 
-  const canSend = (input.trim().length > 0 || attachments.length > 0) && !isStreaming;
+  const isLocked = Boolean(limitExceededMessage);
+  const canSend = !isLocked && (input.trim().length > 0 || attachments.length > 0) && !isStreaming;
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -163,16 +169,36 @@ export const Composer: React.FC<ComposerProps> = ({
         </div>
       )}
 
+      {/* Token Limit Reached Banner */}
+      {limitExceededMessage && (
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-[#DC2626]/20 bg-[#DC2626]/8 dark:bg-[#DC2626]/12 rounded-t-2xl">
+          <div className="flex items-center gap-2 text-xs text-[#991B1B] dark:text-[#FCA5A5]">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{limitExceededMessage}</span>
+          </div>
+          {onOpenBilling && (
+            <button
+              type="button"
+              onClick={onOpenBilling}
+              className="px-3 py-1 rounded-lg text-xs font-medium bg-[#2563EB] text-white hover:bg-[#1D4ED8] transition-colors cursor-pointer shrink-0"
+            >
+              Upgrade plan
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Textarea */}
       <div className="px-4 pt-3.5 pb-2">
         <textarea
           ref={textareaRef}
           value={input}
+          disabled={isLocked}
           onChange={handleInputResize}
           onKeyDown={handleKeyDown}
           rows={2}
-          placeholder={placeholder}
-          className="w-full bg-transparent text-[15.5px] leading-relaxed text-[#1A1917] dark:text-[#F4F3EF] placeholder:text-[#8E887E] dark:placeholder:text-[#7A7F8B] focus:outline-none resize-none max-h-[220px]"
+          placeholder={isLocked ? 'Monthly token limit reached — upgrade your plan to continue' : placeholder}
+          className="w-full bg-transparent text-[15.5px] leading-relaxed text-[#1A1917] dark:text-[#F4F3EF] placeholder:text-[#8E887E] dark:placeholder:text-[#7A7F8B] focus:outline-none resize-none max-h-[220px] disabled:opacity-60 disabled:cursor-not-allowed"
         />
       </div>
 

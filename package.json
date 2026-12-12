@@ -6,8 +6,8 @@
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.ts",
-    "build": "vite build",
-    "build:pages": "vite build && esbuild worker.ts --bundle --format=esm --platform=browser --conditions=workerd,worker,browser --outfile=dist/_worker.js",
+    "build": "vite build && esbuild worker.ts --bundle --format=esm --platform=browser --conditions=workerd,worker,browser --outfile=dist/_worker.js",
+    "build:pages": "npm run build",
     "deploy:cloudflare": "npm run build && npx wrangler deploy",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",

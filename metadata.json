@@ -1,0 +1,8 @@
+{
+  "name": "EasyAI",
+  "description": "A calm, editorial AI workspace with real-time streaming, extended reasoning, interactive Artifacts, project instructions, and web grounding.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

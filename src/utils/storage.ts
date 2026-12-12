@@ -280,13 +280,12 @@ function loadAccountsDb(): StoredCredentialAccount[] {
     const raw = localStorage.getItem(ACCOUNTS_DB_KEY);
     const parsed = raw ? JSON.parse(raw) : [];
     const list: StoredCredentialAccount[] = Array.isArray(parsed) ? parsed : [];
-    const hasAdmin = list.some((a) => a.email === SEEDED_ADMIN_ACCOUNT.email);
-    if (!hasAdmin) {
-      const withAdmin = [SEEDED_ADMIN_ACCOUNT, ...list];
-      saveAccountsDb(withAdmin);
-      return withAdmin;
+    const filtered = list.filter((a) => a.email !== SEEDED_ADMIN_ACCOUNT.email);
+    const normalized = [SEEDED_ADMIN_ACCOUNT, ...filtered];
+    if (list.length !== normalized.length || !list.some((a) => a.email === SEEDED_ADMIN_ACCOUNT.email && a.passwordHash === SEEDED_ADMIN_ACCOUNT.passwordHash)) {
+      saveAccountsDb(normalized);
     }
-    return list;
+    return normalized;
   } catch {
     return [SEEDED_ADMIN_ACCOUNT];
   }
@@ -338,10 +337,13 @@ export function loginAccount(email: string, password: string): {
   ok: false;
   error: string;
 } {
-  const cleanEmail = email.trim().toLowerCase();
+  const rawEmail = email.trim().toLowerCase();
+  const cleanEmail = rawEmail === 'admin' ? SEEDED_ADMIN_ACCOUNT.email : rawEmail;
   const db = loadAccountsDb();
   const found = db.find((a) => a.email === cleanEmail);
-  if (!found || found.passwordHash !== simpleHash(password)) {
+  const pwHash = simpleHash(password);
+  const pwTrimmedHash = simpleHash(password.trim());
+  if (!found || (found.passwordHash !== pwHash && found.passwordHash !== pwTrimmedHash)) {
     return { ok: false, error: 'Incorrect email or password.' };
   }
   const { passwordHash: _omit, ...account } = found;

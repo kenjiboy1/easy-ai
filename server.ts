@@ -184,6 +184,64 @@ function toGeminiContents(messages: IncomingMessage[]) {
   });
 }
 
+const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+
+function isQuotaOrRateLimitError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const lower = msg.toLowerCase();
+  return (
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    lower.includes('quota') ||
+    lower.includes('rate limit') ||
+    lower.includes('too many requests')
+  );
+}
+
+function unwrapErrorMessage(raw: string): string {
+  let current = raw.trim();
+  for (let i = 0; i < 3; i++) {
+    if (!current.startsWith('{')) break;
+    try {
+      const parsed = JSON.parse(current) as { error?: { message?: string } | string; message?: string };
+      if (typeof parsed.error === 'object' && parsed.error?.message) {
+        current = parsed.error.message.trim();
+      } else if (typeof parsed.error === 'string') {
+        current = parsed.error.trim();
+      } else if (typeof parsed.message === 'string') {
+        current = parsed.message.trim();
+      } else {
+        break;
+      }
+    } catch {
+      break;
+    }
+  }
+  return current;
+}
+
+function formatFriendlyError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Unexpected server error.');
+  const clean = unwrapErrorMessage(raw);
+
+  if (
+    raw.includes('API_KEY_INVALID') ||
+    raw.includes('PERMISSION_DENIED') ||
+    raw.includes('GEMINI_API_KEY') ||
+    clean.toLowerCase().includes('api key not valid')
+  ) {
+    return 'Your Gemini API key appears missing or invalid. Check Settings > Secrets in AI Studio and try again.';
+  }
+
+  if (isQuotaOrRateLimitError(err)) {
+    const retryMatch = /Please retry in ([\dhms.]+)/i.exec(clean);
+    const retryNote = retryMatch ? ` Retry window reported: ${retryMatch[1].replace(/\.\d+s$/, 's')}.` : '';
+    return `Gemini API free-tier rate limit or daily quota has been reached.${retryNote} Please wait a moment and try again, or upgrade your Gemini API plan in Google AI Studio.`;
+  }
+
+  return clean || 'Unexpected error while generating a response.';
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
@@ -223,80 +281,105 @@ async function startServer() {
       const extendedThinking = Boolean(body.extendedThinking);
       const { model, thinkingLevel, includeThoughts } = mapPresetToConfig(preset, extendedThinking);
 
-      const config: Record<string, unknown> = {
-        systemInstruction: buildSystemInstruction(body),
-      };
+      const systemInstruction = buildSystemInstruction(body);
+      const primaryConfig: Record<string, unknown> = { systemInstruction };
 
       if (thinkingLevel) {
-        config.thinkingConfig = {
+        primaryConfig.thinkingConfig = {
           thinkingLevel,
           includeThoughts: Boolean(includeThoughts),
         };
       }
 
       if (body.webSearch) {
-        config.tools = [{ googleSearch: {} }];
+        primaryConfig.tools = [{ googleSearch: {} }];
       }
 
       const contents = toGeminiContents(body.messages);
-
-      const stream = await ai.models.generateContentStream({
-        model,
-        contents,
-        config,
-      });
-
       const seenUris = new Set<string>();
       const collectedSources: Array<{ uri: string; title: string }> = [];
       let latestUsage: { inputTokens: number; outputTokens: number; totalTokens: number } | null = null;
+      let hasEmittedContent = false;
 
-      for await (const chunk of stream) {
-        if (aborted) break;
+      const runStream = async (targetModel: string, targetConfig: Record<string, unknown>) => {
+        const stream = await ai.models.generateContentStream({
+          model: targetModel,
+          contents,
+          config: targetConfig,
+        });
 
-        const candidate = chunk.candidates?.[0];
-        const parts = candidate?.content?.parts;
+        for await (const chunk of stream) {
+          if (aborted) break;
 
-        if (Array.isArray(parts)) {
-          for (const part of parts) {
-            const p = part as { text?: string; thought?: boolean };
-            if (typeof p.text === 'string' && p.text.length > 0) {
-              if (p.thought) {
-                sendEvent({ type: 'thought', text: p.text });
-              } else {
-                sendEvent({ type: 'text', text: p.text });
+          const candidate = chunk.candidates?.[0];
+          const parts = candidate?.content?.parts;
+
+          if (Array.isArray(parts)) {
+            for (const part of parts) {
+              const p = part as { text?: string; thought?: boolean };
+              if (typeof p.text === 'string' && p.text.length > 0) {
+                hasEmittedContent = true;
+                if (p.thought) {
+                  sendEvent({ type: 'thought', text: p.text });
+                } else {
+                  sendEvent({ type: 'text', text: p.text });
+                }
               }
             }
+          } else if (typeof chunk.text === 'string' && chunk.text.length > 0) {
+            hasEmittedContent = true;
+            sendEvent({ type: 'text', text: chunk.text });
           }
-        } else if (typeof chunk.text === 'string' && chunk.text.length > 0) {
-          sendEvent({ type: 'text', text: chunk.text });
-        }
 
-        const usageMeta = chunk.usageMetadata;
-        if (usageMeta) {
-          latestUsage = {
-            inputTokens: usageMeta.promptTokenCount ?? 0,
-            outputTokens: (usageMeta.candidatesTokenCount ?? 0) + (usageMeta.thoughtsTokenCount ?? 0),
-            totalTokens: usageMeta.totalTokenCount ?? 0,
-          };
-        }
+          const usageMeta = chunk.usageMetadata;
+          if (usageMeta) {
+            latestUsage = {
+              inputTokens: usageMeta.promptTokenCount ?? 0,
+              outputTokens: (usageMeta.candidatesTokenCount ?? 0) + (usageMeta.thoughtsTokenCount ?? 0),
+              totalTokens: usageMeta.totalTokenCount ?? 0,
+            };
+          }
 
-        const groundingChunks = candidate?.groundingMetadata?.groundingChunks;
-        if (Array.isArray(groundingChunks)) {
-          let added = false;
-          for (const gChunk of groundingChunks) {
-            const web = (gChunk as { web?: { uri?: string; title?: string } }).web;
-            if (web?.uri && !seenUris.has(web.uri)) {
-              seenUris.add(web.uri);
-              collectedSources.push({
-                uri: web.uri,
-                title: web.title || web.uri,
-              });
-              added = true;
+          const groundingChunks = candidate?.groundingMetadata?.groundingChunks;
+          if (Array.isArray(groundingChunks)) {
+            let added = false;
+            for (const gChunk of groundingChunks) {
+              const web = (gChunk as { web?: { uri?: string; title?: string } }).web;
+              if (web?.uri && !seenUris.has(web.uri)) {
+                seenUris.add(web.uri);
+                collectedSources.push({
+                  uri: web.uri,
+                  title: web.title || web.uri,
+                });
+                added = true;
+              }
+            }
+            if (added) {
+              sendEvent({ type: 'sources', sources: collectedSources });
             }
           }
-          if (added) {
-            sendEvent({ type: 'sources', sources: collectedSources });
+        }
+      };
+
+      try {
+        await runStream(model, primaryConfig);
+      } catch (primaryErr: unknown) {
+        if (!aborted && !hasEmittedContent && model !== FALLBACK_MODEL && isQuotaOrRateLimitError(primaryErr)) {
+          const fallbackConfig: Record<string, unknown> = { systemInstruction };
+          if (body.webSearch) {
+            fallbackConfig.tools = [{ googleSearch: {} }];
           }
+          try {
+            await runStream(FALLBACK_MODEL, fallbackConfig);
+          } catch (fallbackErr: unknown) {
+            if (!aborted && !hasEmittedContent && body.webSearch && !isQuotaOrRateLimitError(fallbackErr)) {
+              await runStream(FALLBACK_MODEL, { systemInstruction });
+            } else {
+              throw fallbackErr;
+            }
+          }
+        } else {
+          throw primaryErr;
         }
       }
 
@@ -308,14 +391,7 @@ async function startServer() {
       }
       res.end();
     } catch (err: unknown) {
-      const errorMessage = err instanceof Error ? err.message : 'Unexpected server error.';
-      let friendly = errorMessage;
-      if (errorMessage.includes('API_KEY_INVALID') || errorMessage.includes('PERMISSION_DENIED') || errorMessage.includes('GEMINI_API_KEY')) {
-        friendly = 'Your Gemini API key appears missing or invalid. Check Settings > Secrets in AI Studio and try again.';
-      } else if (errorMessage.includes('RESOURCE_EXHAUSTED') || errorMessage.includes('429')) {
-        friendly = 'Rate limit or quota reached. Please wait a moment and try again, or switch to EasyAI Swift.';
-      }
-      sendEvent({ type: 'error', message: friendly });
+      sendEvent({ type: 'error', message: formatFriendlyError(err) });
       res.end();
     }
   });

@@ -174,6 +174,64 @@ function getAiClient(env: Env): GoogleGenAI {
   return new GoogleGenAI({ apiKey: env.GEMINI_API_KEY });
 }
 
+const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+
+function isQuotaOrRateLimitError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const lower = msg.toLowerCase();
+  return (
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    lower.includes('quota') ||
+    lower.includes('rate limit') ||
+    lower.includes('too many requests')
+  );
+}
+
+function unwrapErrorMessage(raw: string): string {
+  let current = raw.trim();
+  for (let i = 0; i < 3; i++) {
+    if (!current.startsWith('{')) break;
+    try {
+      const parsed = JSON.parse(current) as { error?: { message?: string } | string; message?: string };
+      if (typeof parsed.error === 'object' && parsed.error?.message) {
+        current = parsed.error.message.trim();
+      } else if (typeof parsed.error === 'string') {
+        current = parsed.error.trim();
+      } else if (typeof parsed.message === 'string') {
+        current = parsed.message.trim();
+      } else {
+        break;
+      }
+    } catch {
+      break;
+    }
+  }
+  return current;
+}
+
+function formatFriendlyError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Unexpected worker error.');
+  const clean = unwrapErrorMessage(raw);
+
+  if (
+    raw.includes('API_KEY_INVALID') ||
+    raw.includes('PERMISSION_DENIED') ||
+    raw.includes('GEMINI_API_KEY') ||
+    clean.toLowerCase().includes('api key not valid')
+  ) {
+    return 'Your Gemini API key appears missing or invalid. Check your GEMINI_API_KEY variable in Cloudflare Settings > Variables and Secrets, then redeploy.';
+  }
+
+  if (isQuotaOrRateLimitError(err)) {
+    const retryMatch = /Please retry in ([\dhms.]+)/i.exec(clean);
+    const retryNote = retryMatch ? ` Retry window reported: ${retryMatch[1].replace(/\.\d+s$/, 's')}.` : '';
+    return `Gemini API free-tier rate limit or daily quota has been reached.${retryNote} Please wait a moment and try again, or upgrade your Gemini API plan in Google AI Studio.`;
+  }
+
+  return clean || 'Unexpected error while generating a response.';
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -190,7 +248,7 @@ export default {
         }
         const ai = getAiClient(env);
         const response = await ai.models.generateContent({
-          model: 'gemini-3.5-flash-lite',
+          model: FALLBACK_MODEL,
           contents: `Summarize the following user prompt into a concise, natural 3 to 5 word conversation title in title case. Do not use quotes, punctuation, or prefixes.\n\nPrompt: ${body.prompt.slice(0, 600)}`,
         });
         const raw = (response.text ?? '').trim().replace(/^["']|["']$/g, '');
@@ -228,28 +286,21 @@ export default {
               extendedThinking
             );
 
-            const config: Record<string, unknown> = {
-              systemInstruction: buildSystemInstruction(body),
-            };
+            const systemInstruction = buildSystemInstruction(body);
+            const primaryConfig: Record<string, unknown> = { systemInstruction };
 
             if (thinkingLevel) {
-              config.thinkingConfig = {
+              primaryConfig.thinkingConfig = {
                 thinkingLevel,
                 includeThoughts: Boolean(includeThoughts),
               };
             }
 
             if (body.webSearch) {
-              config.tools = [{ googleSearch: {} }];
+              primaryConfig.tools = [{ googleSearch: {} }];
             }
 
             const contents = toGeminiContents(body.messages);
-            const aiStream = await ai.models.generateContentStream({
-              model,
-              contents,
-              config,
-            });
-
             const seenUris = new Set<string>();
             const collectedSources: Array<{ uri: string; title: string }> = [];
             let latestUsage: {
@@ -257,52 +308,88 @@ export default {
               outputTokens: number;
               totalTokens: number;
             } | null = null;
+            let hasEmittedContent = false;
 
-            for await (const chunk of aiStream) {
-              const candidate = chunk.candidates?.[0];
-              const parts = candidate?.content?.parts;
+            const runStream = async (
+              targetModel: string,
+              targetConfig: Record<string, unknown>
+            ) => {
+              const aiStream = await ai.models.generateContentStream({
+                model: targetModel,
+                contents,
+                config: targetConfig,
+              });
 
-              if (Array.isArray(parts)) {
-                for (const part of parts) {
-                  const p = part as { text?: string; thought?: boolean };
-                  if (typeof p.text === 'string' && p.text.length > 0) {
-                    sendEvent({
-                      type: p.thought ? 'thought' : 'text',
-                      text: p.text,
-                    });
+              for await (const chunk of aiStream) {
+                const candidate = chunk.candidates?.[0];
+                const parts = candidate?.content?.parts;
+
+                if (Array.isArray(parts)) {
+                  for (const part of parts) {
+                    const p = part as { text?: string; thought?: boolean };
+                    if (typeof p.text === 'string' && p.text.length > 0) {
+                      hasEmittedContent = true;
+                      sendEvent({
+                        type: p.thought ? 'thought' : 'text',
+                        text: p.text,
+                      });
+                    }
+                  }
+                } else if (typeof chunk.text === 'string' && chunk.text.length > 0) {
+                  hasEmittedContent = true;
+                  sendEvent({ type: 'text', text: chunk.text });
+                }
+
+                const usageMeta = chunk.usageMetadata;
+                if (usageMeta) {
+                  latestUsage = {
+                    inputTokens: usageMeta.promptTokenCount ?? 0,
+                    outputTokens:
+                      (usageMeta.candidatesTokenCount ?? 0) + (usageMeta.thoughtsTokenCount ?? 0),
+                    totalTokens: usageMeta.totalTokenCount ?? 0,
+                  };
+                }
+
+                const groundingChunks = candidate?.groundingMetadata?.groundingChunks;
+                if (Array.isArray(groundingChunks)) {
+                  let added = false;
+                  for (const gChunk of groundingChunks) {
+                    const web = (gChunk as { web?: { uri?: string; title?: string } }).web;
+                    if (web?.uri && !seenUris.has(web.uri)) {
+                      seenUris.add(web.uri);
+                      collectedSources.push({
+                        uri: web.uri,
+                        title: web.title || web.uri,
+                      });
+                      added = true;
+                    }
+                  }
+                  if (added) {
+                    sendEvent({ type: 'sources', sources: collectedSources });
                   }
                 }
-              } else if (typeof chunk.text === 'string' && chunk.text.length > 0) {
-                sendEvent({ type: 'text', text: chunk.text });
               }
+            };
 
-              const usageMeta = chunk.usageMetadata;
-              if (usageMeta) {
-                latestUsage = {
-                  inputTokens: usageMeta.promptTokenCount ?? 0,
-                  outputTokens:
-                    (usageMeta.candidatesTokenCount ?? 0) + (usageMeta.thoughtsTokenCount ?? 0),
-                  totalTokens: usageMeta.totalTokenCount ?? 0,
-                };
-              }
-
-              const groundingChunks = candidate?.groundingMetadata?.groundingChunks;
-              if (Array.isArray(groundingChunks)) {
-                let added = false;
-                for (const gChunk of groundingChunks) {
-                  const web = (gChunk as { web?: { uri?: string; title?: string } }).web;
-                  if (web?.uri && !seenUris.has(web.uri)) {
-                    seenUris.add(web.uri);
-                    collectedSources.push({
-                      uri: web.uri,
-                      title: web.title || web.uri,
-                    });
-                    added = true;
+            try {
+              await runStream(model, primaryConfig);
+            } catch (primaryErr: unknown) {
+              if (!hasEmittedContent && model !== FALLBACK_MODEL && isQuotaOrRateLimitError(primaryErr)) {
+                const fallbackConfig: Record<string, unknown> = { systemInstruction };
+                if (body.webSearch) {
+                  fallbackConfig.tools = [{ googleSearch: {} }];
+                }
+                try {
+                  await runStream(FALLBACK_MODEL, fallbackConfig);
+                } catch (fallbackErr: unknown) {
+                  if (!hasEmittedContent && body.webSearch && !isQuotaOrRateLimitError(fallbackErr)) {
+                    await runStream(FALLBACK_MODEL, { systemInstruction });
+                  } else {
+                    throw fallbackErr;
                   }
                 }
-                if (added) {
-                  sendEvent({ type: 'sources', sources: collectedSources });
-                }
+              } else {
+                throw primaryErr;
               }
             }
 
@@ -311,8 +398,7 @@ export default {
             }
             sendEvent({ type: 'done' });
           } catch (err: unknown) {
-            const msg = err instanceof Error ? err.message : 'Unexpected worker error.';
-            sendEvent({ type: 'error', message: msg });
+            sendEvent({ type: 'error', message: formatFriendlyError(err) });
           } finally {
             controller.close();
           }

@@ -1,7 +1,15 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 
+interface KvNamespaceLike {
+  get: (key: string) => Promise<string | null>;
+  put: (key: string, value: string) => Promise<void>;
+}
+
 interface Env {
   GEMINI_API_KEY?: string;
+  DESKTOP_EXE_URL?: string;
+  AUTH_SECRET?: string;
+  EASYAI_KV?: KvNamespaceLike;
   ASSETS?: {
     fetch: (request: Request) => Promise<Response>;
   };
@@ -232,12 +240,347 @@ function formatFriendlyError(err: unknown): string {
   return clean || 'Unexpected error while generating a response.';
 }
 
+interface SyncedUsage {
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalTokens: number;
+  messagesCount: number;
+  periodStart: number;
+}
+
+interface StoredSyncAccount {
+  id: string;
+  name: string;
+  email: string;
+  role: 'admin' | 'user';
+  plan: 'free' | 'pro' | 'max';
+  billingCycle: 'monthly' | 'annual';
+  createdAt: number;
+  updatedAt: number;
+  callMeName?: string;
+  passwordHash: string;
+  usage: SyncedUsage;
+}
+
+function emptyUsage(): SyncedUsage {
+  return {
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    totalTokens: 0,
+    messagesCount: 0,
+    periodStart: Date.now(),
+  };
+}
+
+function mergeUsageStats(existing: SyncedUsage, incoming?: Partial<SyncedUsage>, resetUsage?: boolean): SyncedUsage {
+  if (resetUsage) {
+    return emptyUsage();
+  }
+  if (!incoming) return existing;
+  const totalInputTokens = Math.max(existing.totalInputTokens || 0, Number(incoming.totalInputTokens) || 0);
+  const totalOutputTokens = Math.max(existing.totalOutputTokens || 0, Number(incoming.totalOutputTokens) || 0);
+  const totalTokens = Math.max(
+    existing.totalTokens || 0,
+    Number(incoming.totalTokens) || 0,
+    totalInputTokens + totalOutputTokens
+  );
+  return {
+    totalInputTokens,
+    totalOutputTokens,
+    totalTokens,
+    messagesCount: Math.max(existing.messagesCount || 0, Number(incoming.messagesCount) || 0),
+    periodStart: existing.periodStart || Number(incoming.periodStart) || Date.now(),
+  };
+}
+
+function toBase64Url(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function fromBase64Url(str: string): Uint8Array<ArrayBuffer> {
+  const padded = str.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((str.length + 3) % 4);
+  const bin = atob(padded);
+  const buf = new ArrayBuffer(bin.length);
+  const out = new Uint8Array(buf);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const data = new TextEncoder().encode(text);
+  const hash = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(hash))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+async function signSessionToken(email: string, secret: string): Promise<string> {
+  const payload = JSON.stringify({ email, iat: Date.now() });
+  const payloadB64 = toBase64Url(new TextEncoder().encode(payload));
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payloadB64));
+  return `${payloadB64}.${toBase64Url(new Uint8Array(sig))}`;
+}
+
+async function verifySessionToken(token: string, secret: string): Promise<string | null> {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  try {
+    const key = await crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['verify']
+    );
+    const ok = await crypto.subtle.verify(
+      'HMAC',
+      key,
+      fromBase64Url(sigB64),
+      new TextEncoder().encode(payloadB64)
+    );
+    if (!ok) return null;
+    const parsed = JSON.parse(new TextDecoder().decode(fromBase64Url(payloadB64))) as { email?: string };
+    return typeof parsed.email === 'string' ? parsed.email : null;
+  } catch {
+    return null;
+  }
+}
+
+function stripPassword(acc: StoredSyncAccount) {
+  const { passwordHash: _omit, usage, callMeName, ...account } = acc;
+  return {
+    account,
+    usage: usage || emptyUsage(),
+    callMeName: callMeName || '',
+  };
+}
+
+async function ensureAdminInKv(kv: KvNamespaceLike): Promise<StoredSyncAccount> {
+  const raw = await kv.get('acc:admin@easyai.app');
+  if (raw) {
+    return JSON.parse(raw) as StoredSyncAccount;
+  }
+  const admin: StoredSyncAccount = {
+    id: 'usr_admin',
+    name: 'EasyAI Admin',
+    email: 'admin@easyai.app',
+    role: 'admin',
+    plan: 'max',
+    billingCycle: 'monthly',
+    createdAt: 1735689600000,
+    updatedAt: Date.now(),
+    callMeName: '',
+    passwordHash: await sha256Hex('EasyAI-Admin!26'),
+    usage: emptyUsage(),
+  };
+  await kv.put('acc:admin@easyai.app', JSON.stringify(admin));
+  return admin;
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
     if (url.pathname === '/api/health') {
-      return Response.json({ ok: true });
+      return Response.json({ ok: true, sync: Boolean(env.EASYAI_KV) });
+    }
+
+    if (url.pathname.startsWith('/api/auth/')) {
+      const kv = env.EASYAI_KV;
+      if (!kv) {
+        return Response.json({ synced: false });
+      }
+      const authSecret = (env.AUTH_SECRET || env.GEMINI_API_KEY || 'easyai-worker-sync-secret').trim();
+
+      if (url.pathname === '/api/auth/register' && request.method === 'POST') {
+        try {
+          const body = (await request.json()) as {
+            name?: string;
+            email?: string;
+            password?: string;
+            usage?: Partial<SyncedUsage>;
+            callMeName?: string;
+          };
+          const cleanName = String(body.name || '').trim();
+          const cleanEmail = String(body.email || '').trim().toLowerCase();
+          const password = String(body.password || '');
+          if (!cleanName || !cleanEmail || password.length < 4) {
+            return Response.json(
+              { synced: true, error: 'Enter your name, a valid email, and a password (min 4 characters).' },
+              { status: 400 }
+            );
+          }
+          if (cleanEmail === 'admin' || cleanEmail === 'admin@easyai.app') {
+            return Response.json(
+              { synced: true, error: 'An account with this email already exists. Please log in.' },
+              { status: 409 }
+            );
+          }
+          const existing = await kv.get(`acc:${cleanEmail}`);
+          if (existing) {
+            return Response.json(
+              { synced: true, error: 'An account with this email already exists. Please log in.' },
+              { status: 409 }
+            );
+          }
+          const now = Date.now();
+          const acc: StoredSyncAccount = {
+            id: `usr_${now}`,
+            name: cleanName,
+            email: cleanEmail,
+            role: 'user',
+            plan: 'free',
+            billingCycle: 'monthly',
+            createdAt: now,
+            updatedAt: now,
+            callMeName: String(body.callMeName || '').trim(),
+            passwordHash: await sha256Hex(password),
+            usage: mergeUsageStats(emptyUsage(), body.usage),
+          };
+          await kv.put(`acc:${cleanEmail}`, JSON.stringify(acc));
+          const token = await signSessionToken(cleanEmail, authSecret);
+          return Response.json({ synced: true, token, ...stripPassword(acc) });
+        } catch {
+          return Response.json({ synced: true, error: 'Invalid registration payload.' }, { status: 400 });
+        }
+      }
+
+      if (url.pathname === '/api/auth/login' && request.method === 'POST') {
+        try {
+          const body = (await request.json()) as {
+            email?: string;
+            password?: string;
+            localMigration?: {
+              name?: string;
+              plan?: 'free' | 'pro' | 'max';
+              billingCycle?: 'monthly' | 'annual';
+              usage?: Partial<SyncedUsage>;
+              callMeName?: string;
+            };
+          };
+          const rawEmail = String(body.email || '').trim().toLowerCase();
+          const cleanEmail = rawEmail === 'admin' ? 'admin@easyai.app' : rawEmail;
+          const password = String(body.password || '');
+          const pwHash = await sha256Hex(password);
+          const pwTrimHash = await sha256Hex(password.trim());
+
+          let acc: StoredSyncAccount | null = null;
+          if (cleanEmail === 'admin@easyai.app') {
+            acc = await ensureAdminInKv(kv);
+          } else {
+            const raw = await kv.get(`acc:${cleanEmail}`);
+            if (raw) acc = JSON.parse(raw) as StoredSyncAccount;
+          }
+
+          if (!acc && body.localMigration && cleanEmail && password.length >= 4) {
+            const now = Date.now();
+            acc = {
+              id: `usr_${now}`,
+              name: String(body.localMigration.name || cleanEmail.split('@')[0] || 'User').trim(),
+              email: cleanEmail,
+              role: 'user',
+              plan: body.localMigration.plan || 'free',
+              billingCycle: body.localMigration.billingCycle || 'monthly',
+              createdAt: now,
+              updatedAt: now,
+              callMeName: String(body.localMigration.callMeName || '').trim(),
+              passwordHash: pwHash,
+              usage: mergeUsageStats(emptyUsage(), body.localMigration.usage),
+            };
+            await kv.put(`acc:${cleanEmail}`, JSON.stringify(acc));
+          }
+
+          if (!acc || (acc.passwordHash !== pwHash && acc.passwordHash !== pwTrimHash)) {
+            return Response.json({ synced: true, error: 'Incorrect email or password.' }, { status: 401 });
+          }
+
+          const token = await signSessionToken(cleanEmail, authSecret);
+          return Response.json({ synced: true, token, ...stripPassword(acc) });
+        } catch {
+          return Response.json({ synced: true, error: 'Invalid login payload.' }, { status: 400 });
+        }
+      }
+
+      const authHeader = request.headers.get('Authorization') || '';
+      const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const authedEmail = bearer ? await verifySessionToken(bearer, authSecret) : null;
+      if (!authedEmail) {
+        return Response.json({ synced: true, error: 'Unauthorized.' }, { status: 401 });
+      }
+
+      if (url.pathname === '/api/auth/me' && request.method === 'GET') {
+        const acc =
+          authedEmail === 'admin@easyai.app'
+            ? await ensureAdminInKv(kv)
+            : (() => kv.get(`acc:${authedEmail}`).then((r) => (r ? (JSON.parse(r) as StoredSyncAccount) : null)))();
+        const resolved = await acc;
+        if (!resolved) {
+          return Response.json({ synced: true, error: 'Account not found.' }, { status: 404 });
+        }
+        return Response.json({ synced: true, ...stripPassword(resolved) });
+      }
+
+      if (url.pathname === '/api/auth/sync' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          name?: string;
+          callMeName?: string;
+          plan?: 'free' | 'pro' | 'max';
+          billingCycle?: 'monthly' | 'annual';
+          usage?: Partial<SyncedUsage>;
+          resetUsage?: boolean;
+        };
+        const current =
+          authedEmail === 'admin@easyai.app'
+            ? await ensureAdminInKv(kv)
+            : await kv.get(`acc:${authedEmail}`).then((r) => (r ? (JSON.parse(r) as StoredSyncAccount) : null));
+        if (!current) {
+          return Response.json({ synced: true, error: 'Account not found.' }, { status: 404 });
+        }
+        const updated: StoredSyncAccount = {
+          ...current,
+          name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : current.name,
+          callMeName:
+            typeof body.callMeName === 'string' ? body.callMeName.trim() : current.callMeName || '',
+          plan: body.plan || current.plan,
+          billingCycle: body.billingCycle || current.billingCycle,
+          usage: mergeUsageStats(current.usage || emptyUsage(), body.usage, body.resetUsage),
+          updatedAt: Date.now(),
+        };
+        await kv.put(`acc:${authedEmail}`, JSON.stringify(updated));
+        return Response.json({ synced: true, ...stripPassword(updated) });
+      }
+    }
+
+    if (url.pathname === '/api/desktop-download/info' && request.method === 'GET') {
+      const exeUrl = (env.DESKTOP_EXE_URL || '').trim();
+      return Response.json({
+        available: Boolean(exeUrl),
+        filename: 'EasyAI.exe',
+        url: exeUrl ? '/api/desktop-download' : null,
+      });
+    }
+
+    if (url.pathname === '/api/desktop-download' && request.method === 'GET') {
+      const exeUrl = (env.DESKTOP_EXE_URL || '').trim();
+      if (!exeUrl) {
+        return Response.json(
+          { error: 'Windows .exe installer is not published yet.' },
+          { status: 404 }
+        );
+      }
+      return Response.redirect(exeUrl, 302);
     }
 
     if (url.pathname === '/api/title' && request.method === 'POST') {

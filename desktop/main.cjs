@@ -1,4 +1,5 @@
 const { app, BrowserWindow, Menu, shell } = require('electron');
+const crypto = require('crypto');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -261,15 +262,127 @@ function readJsonBody(req) {
 }
 
 function resolveDistDir() {
-  const packagedDist = path.join(__dirname, 'dist');
-  if (fs.existsSync(path.join(packagedDist, 'index.html'))) {
-    return packagedDist;
+  const candidates = [
+    process.resourcesPath ? path.join(process.resourcesPath, 'web') : '',
+    path.join(__dirname, 'web'),
+    path.join(__dirname, 'dist'),
+    path.join(__dirname, '..', 'dist'),
+  ].filter(Boolean);
+
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'index.html'))) {
+      return dir;
+    }
   }
-  const devDist = path.join(__dirname, '..', 'dist');
-  if (fs.existsSync(path.join(devDist, 'index.html'))) {
-    return devDist;
+  return candidates[0] || path.join(__dirname, 'web');
+}
+
+function emptyUsage() {
+  return {
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    totalTokens: 0,
+    messagesCount: 0,
+    periodStart: Date.now(),
+  };
+}
+
+function mergeUsageStats(existing, incoming, resetUsage) {
+  if (resetUsage) return emptyUsage();
+  if (!incoming) return existing;
+  const totalInputTokens = Math.max(existing.totalInputTokens || 0, Number(incoming.totalInputTokens) || 0);
+  const totalOutputTokens = Math.max(existing.totalOutputTokens || 0, Number(incoming.totalOutputTokens) || 0);
+  const totalTokens = Math.max(
+    existing.totalTokens || 0,
+    Number(incoming.totalTokens) || 0,
+    totalInputTokens + totalOutputTokens
+  );
+  return {
+    totalInputTokens,
+    totalOutputTokens,
+    totalTokens,
+    messagesCount: Math.max(existing.messagesCount || 0, Number(incoming.messagesCount) || 0),
+    periodStart: existing.periodStart || Number(incoming.periodStart) || Date.now(),
+  };
+}
+
+function sha256Hex(text) {
+  return crypto.createHash('sha256').update(text).digest('hex');
+}
+
+function signDesktopToken(email, secret) {
+  const payloadB64 = Buffer.from(JSON.stringify({ email, iat: Date.now() })).toString('base64url');
+  const sigB64 = crypto.createHmac('sha256', secret).update(payloadB64).digest('base64url');
+  return `${payloadB64}.${sigB64}`;
+}
+
+function verifyDesktopToken(token, secret) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  const expected = crypto.createHmac('sha256', secret).update(payloadB64).digest('base64url');
+  const sigBuf = Buffer.from(sigB64);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
   }
-  return packagedDist;
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    return parsed && typeof parsed.email === 'string' ? parsed.email : null;
+  } catch {
+    return null;
+  }
+}
+
+function getDesktopAccountsPath() {
+  return path.join(app.getPath('userData'), 'accounts.json');
+}
+
+function readDesktopAccounts() {
+  const filePath = getDesktopAccountsPath();
+  let map = {};
+  try {
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (parsed && typeof parsed === 'object') map = parsed;
+    }
+  } catch {
+    map = {};
+  }
+  if (!map['admin@easyai.app']) {
+    map['admin@easyai.app'] = {
+      id: 'usr_admin',
+      name: 'EasyAI Admin',
+      email: 'admin@easyai.app',
+      role: 'admin',
+      plan: 'max',
+      billingCycle: 'monthly',
+      createdAt: 1735689600000,
+      updatedAt: Date.now(),
+      callMeName: '',
+      passwordHash: sha256Hex('EasyAI-Admin!26'),
+      usage: emptyUsage(),
+    };
+    writeDesktopAccounts(map);
+  }
+  return map;
+}
+
+function writeDesktopAccounts(map) {
+  try {
+    fs.writeFileSync(getDesktopAccountsPath(), JSON.stringify(map, null, 2), 'utf8');
+  } catch {
+    // Ignore
+  }
+}
+
+function stripDesktopPassword(acc) {
+  const { passwordHash: _omit, usage, callMeName, ...account } = acc;
+  return {
+    account,
+    usage: usage || emptyUsage(),
+    callMeName: callMeName || '',
+  };
 }
 
 async function createDesktopServer() {
@@ -288,6 +401,159 @@ async function createDesktopServer() {
         })
       );
       return;
+    }
+
+    if (urlPath === '/api/desktop-download/info') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ available: false, filename: 'EasyAI.exe', url: null }));
+      return;
+    }
+
+    if (urlPath.startsWith('/api/auth/')) {
+      if (settings.remoteUrl) {
+        try {
+          const headers = { 'Content-Type': 'application/json' };
+          if (req.headers.authorization) {
+            headers.Authorization = req.headers.authorization;
+          }
+          const fetchOpts = { method: req.method || 'GET', headers };
+          if (req.method !== 'GET' && req.method !== 'HEAD') {
+            const body = await readJsonBody(req).catch(() => ({}));
+            fetchOpts.body = JSON.stringify(body);
+          }
+          const upstream = await fetch(`${settings.remoteUrl}${urlPath}`, fetchOpts);
+          const text = await upstream.text();
+          res.writeHead(upstream.status, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(text);
+          return;
+        } catch {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: false }));
+          return;
+        }
+      }
+
+      const secret = (settings.apiKey || 'easyai-desktop-local-secret').trim();
+      if (urlPath === '/api/auth/register' && req.method === 'POST') {
+        const body = await readJsonBody(req).catch(() => ({}));
+        const cleanName = String(body.name || '').trim();
+        const cleanEmail = String(body.email || '').trim().toLowerCase();
+        const password = String(body.password || '');
+        if (!cleanName || !cleanEmail || password.length < 4) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, error: 'Enter your name, a valid email, and a password (min 4 characters).' }));
+          return;
+        }
+        const store = readDesktopAccounts();
+        if (cleanEmail === 'admin' || store[cleanEmail]) {
+          res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, error: 'An account with this email already exists. Please log in.' }));
+          return;
+        }
+        const now = Date.now();
+        const acc = {
+          id: `usr_${now}`,
+          name: cleanName,
+          email: cleanEmail,
+          role: 'user',
+          plan: 'free',
+          billingCycle: 'monthly',
+          createdAt: now,
+          updatedAt: now,
+          callMeName: String(body.callMeName || '').trim(),
+          passwordHash: sha256Hex(password),
+          usage: mergeUsageStats(emptyUsage(), body.usage),
+        };
+        store[cleanEmail] = acc;
+        writeDesktopAccounts(store);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ synced: true, token: signDesktopToken(cleanEmail, secret), ...stripDesktopPassword(acc) }));
+        return;
+      }
+
+      if (urlPath === '/api/auth/login' && req.method === 'POST') {
+        const body = await readJsonBody(req).catch(() => ({}));
+        const rawEmail = String(body.email || '').trim().toLowerCase();
+        const cleanEmail = rawEmail === 'admin' ? 'admin@easyai.app' : rawEmail;
+        const password = String(body.password || '');
+        const pwHash = sha256Hex(password);
+        const pwTrimHash = sha256Hex(password.trim());
+        const store = readDesktopAccounts();
+        let acc = store[cleanEmail];
+        if (!acc && body.localMigration && cleanEmail && password.length >= 4) {
+          const now = Date.now();
+          acc = {
+            id: `usr_${now}`,
+            name: String(body.localMigration.name || cleanEmail.split('@')[0] || 'User').trim(),
+            email: cleanEmail,
+            role: 'user',
+            plan: body.localMigration.plan || 'free',
+            billingCycle: body.localMigration.billingCycle || 'monthly',
+            createdAt: now,
+            updatedAt: now,
+            callMeName: String(body.localMigration.callMeName || '').trim(),
+            passwordHash: pwHash,
+            usage: mergeUsageStats(emptyUsage(), body.localMigration.usage),
+          };
+          store[cleanEmail] = acc;
+          writeDesktopAccounts(store);
+        }
+        if (!acc || (acc.passwordHash !== pwHash && acc.passwordHash !== pwTrimHash)) {
+          res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, error: 'Incorrect email or password.' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ synced: true, token: signDesktopToken(cleanEmail, secret), ...stripDesktopPassword(acc) }));
+        return;
+      }
+
+      const authHeader = req.headers.authorization || '';
+      const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const authedEmail = bearer ? verifyDesktopToken(bearer, secret) : null;
+      if (!authedEmail) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ synced: true, error: 'Unauthorized.' }));
+        return;
+      }
+
+      if (urlPath === '/api/auth/me' && req.method === 'GET') {
+        const store = readDesktopAccounts();
+        const acc = store[authedEmail];
+        if (!acc) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, error: 'Account not found.' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ synced: true, ...stripDesktopPassword(acc) }));
+        return;
+      }
+
+      if (urlPath === '/api/auth/sync' && req.method === 'POST') {
+        const store = readDesktopAccounts();
+        const current = store[authedEmail];
+        if (!current) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, error: 'Account not found.' }));
+          return;
+        }
+        const body = await readJsonBody(req).catch(() => ({}));
+        const updated = {
+          ...current,
+          name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : current.name,
+          callMeName: typeof body.callMeName === 'string' ? body.callMeName.trim() : current.callMeName || '',
+          plan: body.plan || current.plan,
+          billingCycle: body.billingCycle || current.billingCycle,
+          usage: mergeUsageStats(current.usage || emptyUsage(), body.usage, body.resetUsage),
+          updatedAt: Date.now(),
+        };
+        store[authedEmail] = updated;
+        writeDesktopAccounts(store);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ synced: true, ...stripDesktopPassword(updated) }));
+        return;
+      }
     }
 
     if (urlPath === '/api/title' && req.method === 'POST') {
@@ -639,9 +905,22 @@ if (!gotLock) {
 
   app.whenReady().then(async () => {
     buildAppMenu();
-    const { server, port } = await createDesktopServer();
-    localServer = server;
-    const baseUrl = `http://127.0.0.1:${port}`;
+    const distDir = resolveDistDir();
+    const hasLocalWeb = fs.existsSync(path.join(distDir, 'index.html'));
+    const desktopSettings = loadDesktopSettings();
+
+    let targetStartUrl = '';
+    let allowedOrigin = '';
+
+    if (!hasLocalWeb && desktopSettings.remoteUrl) {
+      targetStartUrl = desktopSettings.remoteUrl;
+      allowedOrigin = desktopSettings.remoteUrl;
+    } else {
+      const { server, port } = await createDesktopServer();
+      localServer = server;
+      targetStartUrl = `http://127.0.0.1:${port}`;
+      allowedOrigin = targetStartUrl;
+    }
 
     mainWindow = new BrowserWindow({
       title: 'EasyAI',
@@ -667,7 +946,7 @@ if (!gotLock) {
     });
 
     mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
-      if (!targetUrl.startsWith(baseUrl)) {
+      if (!targetUrl.startsWith(allowedOrigin)) {
         event.preventDefault();
         if (targetUrl.startsWith('https://') || targetUrl.startsWith('http://')) {
           shell.openExternal(targetUrl);
@@ -675,7 +954,7 @@ if (!gotLock) {
       }
     });
 
-    await mainWindow.loadURL(baseUrl);
+    await mainWindow.loadURL(targetStartUrl);
 
     mainWindow.on('closed', () => {
       mainWindow = null;

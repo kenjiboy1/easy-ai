@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bell,
   Briefcase,
@@ -6,6 +6,7 @@ import {
   Code2,
   Copy,
   CreditCard,
+  Download,
   ExternalLink,
   FileText,
   FolderPlus,
@@ -36,13 +37,53 @@ import {
 } from '../types/chat';
 import {
   DISCORD_SERVER_URL,
-  loginAccount,
+  loginAccountWithSync,
   PLAN_CATALOG,
-  registerAccount,
+  registerAccountWithSync,
 } from '../utils/storage';
 import { MODEL_PRESETS, WRITING_STYLES } from './Composer';
 import { EasyMark } from './EasyMark';
 import { SettingsTabId } from './Sidebar';
+
+interface DesktopExeStatus {
+  loading: boolean;
+  available: boolean;
+  url: string | null;
+  filename: string;
+}
+
+function useDesktopExeStatus(): DesktopExeStatus {
+  const [status, setStatus] = useState<DesktopExeStatus>({
+    loading: true,
+    available: false,
+    url: null,
+    filename: 'EasyAI.exe',
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/desktop-download/info')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { available?: boolean; url?: string | null; filename?: string } | null) => {
+        if (cancelled) return;
+        setStatus({
+          loading: false,
+          available: Boolean(data?.available && data?.url),
+          url: data?.url || null,
+          filename: data?.filename || 'EasyAI.exe',
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setStatus((prev) => ({ ...prev, loading: false, available: false }));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  return status;
+}
 
 interface ToggleSwitchProps {
   checked: boolean;
@@ -357,6 +398,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab);
   const [navSearch, setNavSearch] = useState('');
   const [copiedOrg, setCopiedOrg] = useState(false);
+  const desktopExeStatus = useDesktopExeStatus();
   const [billingCycle, setBillingCycle] = useState<'monthly' | 'annual'>(
     account?.billingCycle ?? 'monthly'
   );
@@ -1430,25 +1472,52 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <h3 className="text-base font-semibold text-[#1A1917] dark:text-[#F4F3EF]">
                   Desktop app
                 </h3>
-                <div className="p-5 rounded-xl border border-[#1A1917]/10 dark:border-[#FFFFFF]/10 bg-white dark:bg-[#202229] space-y-3">
-                  <div className="flex items-center gap-3">
-                    <EasyMark size={36} />
-                    <div>
-                      <p className="text-sm font-semibold text-[#1A1917] dark:text-[#F4F3EF]">
-                        {(window as unknown as { easyDesktop?: { isDesktop?: boolean } }).easyDesktop?.isDesktop
-                          ? 'EasyAI Windows Desktop (Active)'
-                          : 'EasyAI Web & Desktop Workspace'}
-                      </p>
-                      <p className="text-xs text-[#6E6A63] dark:text-[#8B8F9A]">
-                        Windows (.exe) · macOS · Linux · Mobile Browser
-                      </p>
+                <div className="p-5 rounded-xl border border-[#1A1917]/10 dark:border-[#FFFFFF]/10 bg-white dark:bg-[#202229] space-y-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <EasyMark size={36} />
+                      <div>
+                        <p className="text-sm font-semibold text-[#1A1917] dark:text-[#F4F3EF]">
+                          {(window as unknown as { easyDesktop?: { isDesktop?: boolean } }).easyDesktop?.isDesktop
+                            ? 'EasyAI Windows Desktop (Active)'
+                            : 'EasyAI Windows Desktop (.exe)'}
+                        </p>
+                        <p className="text-xs text-[#6E6A63] dark:text-[#8B8F9A]">
+                          Windows 10 / 11 · Standalone Desktop App
+                        </p>
+                      </div>
                     </div>
+                    {(window as unknown as { easyDesktop?: { isDesktop?: boolean } }).easyDesktop?.isDesktop ? (
+                      <span className="text-xs font-medium text-[#15803D] dark:text-[#4ADE80] shrink-0">
+                        Active
+                      </span>
+                    ) : desktopExeStatus.available && desktopExeStatus.url ? (
+                      <a
+                        href={desktopExeStatus.url}
+                        download={desktopExeStatus.filename}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] dark:bg-[#38BDF8] dark:hover:bg-[#0EA5E9] text-white dark:text-[#0B0F17] text-xs font-medium transition-colors shrink-0"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Download .exe
+                      </a>
+                    ) : (
+                      <span className="text-xs font-medium text-[#6E6A63] dark:text-[#8B8F9A] shrink-0">
+                        {desktopExeStatus.loading ? 'Checking…' : 'Coming soon'}
+                      </span>
+                    )}
                   </div>
                   <p className="text-xs text-[#6E6A63] dark:text-[#8B8F9A] leading-relaxed">
                     {(window as unknown as { easyDesktop?: { isDesktop?: boolean } }).easyDesktop?.isDesktop
                       ? 'You are running the native EasyAI Desktop app with full parity to the web workspace—including Artifacts, ZIP workflows, and keyboard shortcuts (Ctrl+, for Settings).'
-                      : 'Build a standalone Windows .exe (Portable + Installer) with identical features by running build-windows-exe.bat from the downloaded project folder, or use your browser’s “Install App” option.'}
+                      : desktopExeStatus.available
+                        ? 'Download the standalone EasyAI.exe Windows app for full parity with the web workspace.'
+                        : 'Use your browser’s “Install App” option to launch EasyAI in a standalone desktop window with keyboard shortcuts (Ctrl+, for Settings).'}
                   </p>
+                  {account?.role === 'admin' && !desktopExeStatus.loading && !desktopExeStatus.available && (
+                    <p className="text-[11px] text-[#6E6A63] dark:text-[#8B8F9A] border-t border-[#1A1917]/8 dark:border-[#FFFFFF]/10 pt-3">
+                      Admin: Run <code>build-windows-exe.bat</code> on Windows to compile <code>EasyAI.exe</code>, then set <code>DESKTOP_EXE_URL</code> (Cloudflare/server env) or place it at <code>public/downloads/EasyAI.exe</code> so users download only the binary.
+                    </p>
+                  )}
                 </div>
               </div>
             )}
@@ -1461,7 +1530,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
 interface AuthModalProps {
   initialMode: 'login' | 'signup';
-  onSuccess: (account: UserAccount) => void;
+  onSuccess: (payload: { account: UserAccount; usage: UsageStats; callMeName: string }) => void;
 }
 
 export const AuthModal: React.FC<AuthModalProps> = ({
@@ -1473,24 +1542,31 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setError(null);
-    if (mode === 'signup') {
-      const res = registerAccount(name, email, password);
-      if (!res.ok) {
-        setError(res.error);
-        return;
+    setSubmitting(true);
+    try {
+      if (mode === 'signup') {
+        const res = await registerAccountWithSync(name, email, password);
+        if (!res.ok) {
+          setError(res.error);
+          return;
+        }
+        onSuccess({ account: res.account, usage: res.usage, callMeName: res.callMeName });
+      } else {
+        const res = await loginAccountWithSync(email, password);
+        if (!res.ok) {
+          setError(res.error);
+          return;
+        }
+        onSuccess({ account: res.account, usage: res.usage, callMeName: res.callMeName });
       }
-      onSuccess(res.account);
-    } else {
-      const res = loginAccount(email, password);
-      if (!res.ok) {
-        setError(res.error);
-        return;
-      }
-      onSuccess(res.account);
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -1506,7 +1582,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           </div>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-6 space-y-4">
+        <form onSubmit={(e) => void handleSubmit(e)} className="p-6 space-y-4">
           <div className="flex items-center gap-1 p-1 rounded-lg bg-[#1A1917]/6 dark:bg-[#FFFFFF]/8">
             <button
               type="button"
@@ -1596,9 +1672,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
           <button
             type="submit"
-            className="w-full py-2.5 rounded-xl text-sm font-medium bg-[#2563EB] text-white hover:bg-[#1D4ED8] transition-colors cursor-pointer"
+            disabled={submitting}
+            className="w-full py-2.5 rounded-xl text-sm font-medium bg-[#2563EB] text-white hover:bg-[#1D4ED8] transition-colors cursor-pointer disabled:opacity-60"
           >
-            {mode === 'login' ? 'Log in' : 'Sign up'}
+            {submitting
+              ? mode === 'login'
+                ? 'Logging in…'
+                : 'Creating account…'
+              : mode === 'login'
+                ? 'Log in'
+                : 'Sign up'}
           </button>
         </form>
       </div>
@@ -1806,37 +1889,83 @@ export const HelpModal: React.FC<{ onClose: () => void }> = ({ onClose }) => (
   </div>
 );
 
-export const DownloadAppsModal: React.FC<{ onClose: () => void }> = ({ onClose }) => (
-  <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55 backdrop-blur-[2px]">
-    <div className="w-full max-w-md rounded-2xl border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#FAF9F5] dark:bg-[#16181D] shadow-2xl overflow-hidden">
-      <div className="flex items-center justify-between px-6 py-4 border-b border-[#1A1917]/8 dark:border-[#FFFFFF]/10">
-        <div className="flex items-center gap-2">
-          <MonitorSmartphone className="w-4 h-4 text-[#2563EB] dark:text-[#38BDF8]" />
-          <h2 className="font-editorial text-lg font-medium text-[#1A1917] dark:text-[#F4F3EF]">
-            EasyAI Apps & Extensions
-          </h2>
-        </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close downloads"
-          className="p-2 rounded-lg text-[#6E6A63] hover:text-[#1A1917] dark:text-[#8B8F9A] dark:hover:text-[#F4F3EF] cursor-pointer"
-        >
-          <X className="w-4 h-4" />
-        </button>
-      </div>
-      <div className="p-6 space-y-3 text-sm">
-        <p className="text-xs text-[#6E6A63] dark:text-[#8B8F9A]">
-          EasyAI runs cleanly in any modern desktop or mobile browser. You can also install this web app to your dock or home screen using your browser&apos;s Install App option.
-        </p>
-        <div className="p-3.5 rounded-xl border border-[#1A1917]/10 dark:border-[#FFFFFF]/10 bg-white dark:bg-[#1C1E24] flex items-center justify-between">
-          <div>
-            <p className="text-sm font-medium text-[#1A1917] dark:text-[#F4F3EF]">Web Workspace</p>
-            <p className="text-xs text-[#6E6A63] dark:text-[#8B8F9A]">macOS · Windows · Linux · Mobile</p>
+export const DownloadAppsModal: React.FC<{ isAdmin?: boolean; onClose: () => void }> = ({
+  isAdmin = false,
+  onClose,
+}) => {
+  const exeStatus = useDesktopExeStatus();
+  const isDesktopRuntime = Boolean(
+    (window as unknown as { easyDesktop?: { isDesktop?: boolean } }).easyDesktop?.isDesktop
+  );
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55 backdrop-blur-[2px]">
+      <div className="w-full max-w-md rounded-2xl border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#FAF9F5] dark:bg-[#16181D] shadow-2xl overflow-hidden">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-[#1A1917]/8 dark:border-[#FFFFFF]/10">
+          <div className="flex items-center gap-2">
+            <MonitorSmartphone className="w-4 h-4 text-[#2563EB] dark:text-[#38BDF8]" />
+            <h2 className="font-editorial text-lg font-medium text-[#1A1917] dark:text-[#F4F3EF]">
+              EasyAI Apps & Extensions
+            </h2>
           </div>
-          <span className="text-xs font-medium text-[#15803D] dark:text-[#4ADE80]">Active</span>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close downloads"
+            className="p-2 rounded-lg text-[#6E6A63] hover:text-[#1A1917] dark:text-[#8B8F9A] dark:hover:text-[#F4F3EF] cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <div className="p-6 space-y-3 text-sm">
+          <p className="text-xs text-[#6E6A63] dark:text-[#8B8F9A] leading-relaxed">
+            Run EasyAI on Windows or install the web workspace directly to your dock or taskbar using your browser&apos;s Install App option.
+          </p>
+
+          <div className="p-3.5 rounded-xl border border-[#1A1917]/10 dark:border-[#FFFFFF]/10 bg-white dark:bg-[#1C1E24] flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-[#1A1917] dark:text-[#F4F3EF]">
+                Windows Desktop (.exe)
+              </p>
+              <p className="text-xs text-[#6E6A63] dark:text-[#8B8F9A]">
+                Windows 10 / 11 · Standalone app
+              </p>
+            </div>
+            {isDesktopRuntime ? (
+              <span className="text-xs font-medium text-[#15803D] dark:text-[#4ADE80] shrink-0">
+                Active
+              </span>
+            ) : exeStatus.available && exeStatus.url ? (
+              <a
+                href={exeStatus.url}
+                download={exeStatus.filename}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] dark:bg-[#38BDF8] dark:hover:bg-[#0EA5E9] text-white dark:text-[#0B0F17] text-xs font-medium transition-colors shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Download .exe
+              </a>
+            ) : (
+              <span className="text-xs font-medium text-[#6E6A63] dark:text-[#8B8F9A] shrink-0">
+                {exeStatus.loading ? 'Checking…' : 'Coming soon'}
+              </span>
+            )}
+          </div>
+
+          {isAdmin && !exeStatus.loading && !exeStatus.available && (
+            <div className="p-3 rounded-xl border border-[#1A1917]/10 dark:border-[#FFFFFF]/10 bg-[#1A1917]/[0.03] dark:bg-white/[0.03] text-[11px] text-[#6E6A63] dark:text-[#8B8F9A] leading-relaxed">
+              Admin: Compile <code>EasyAI.exe</code> on Windows with <code>build-windows-exe.bat</code>, host it (e.g. GitHub Releases or R2), and set <code>DESKTOP_EXE_URL</code> so this button downloads only <code>EasyAI.exe</code>.
+            </div>
+          )}
+
+          <div className="p-3.5 rounded-xl border border-[#1A1917]/10 dark:border-[#FFFFFF]/10 bg-white dark:bg-[#1C1E24] flex items-center justify-between">
+            <div>
+              <p className="text-sm font-medium text-[#1A1917] dark:text-[#F4F3EF]">Web Workspace</p>
+              <p className="text-xs text-[#6E6A63] dark:text-[#8B8F9A]">macOS · Windows · Linux · Mobile</p>
+            </div>
+            <span className="text-xs font-medium text-[#15803D] dark:text-[#4ADE80]">Active</span>
+          </div>
         </div>
       </div>
     </div>
-  </div>
-);
+  );
+};

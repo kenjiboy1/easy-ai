@@ -8,3 +8,5 @@ coverage/
 !.env.example
 desktop/node_modules/
 desktop/release/
+desktop/package-lock.json
+.data/

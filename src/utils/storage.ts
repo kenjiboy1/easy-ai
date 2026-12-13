@@ -12,6 +12,7 @@ const PROJECTS_KEY = 'easyai_projects_v1';
 const PREFS_KEY = 'easyai_preferences_v1';
 const ACCOUNT_KEY = 'easyai_account_v1';
 const ACCOUNTS_DB_KEY = 'easyai_accounts_db_v1';
+const AUTH_TOKEN_KEY = 'easyai_auth_token_v1';
 const USAGE_KEY = 'easyai_usage_v1';
 
 export const DISCORD_SERVER_URL = 'https://discord.gg/easyai';
@@ -253,6 +254,29 @@ export function saveCurrentAccount(account: UserAccount | null): void {
 
 interface StoredCredentialAccount extends UserAccount {
   passwordHash: string;
+  usage?: UsageStats;
+  callMeName?: string;
+  updatedAt?: number;
+}
+
+export function loadAuthToken(): string | null {
+  try {
+    return localStorage.getItem(AUTH_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function saveAuthToken(token: string | null): void {
+  try {
+    if (!token) {
+      localStorage.removeItem(AUTH_TOKEN_KEY);
+    } else {
+      localStorage.setItem(AUTH_TOKEN_KEY, token);
+    }
+  } catch {
+    // Ignore
+  }
 }
 
 function simpleHash(input: string): string {
@@ -273,6 +297,7 @@ const SEEDED_ADMIN_ACCOUNT: StoredCredentialAccount = {
   billingCycle: 'monthly',
   createdAt: 1735689600000,
   passwordHash: 'vpbbnu',
+  usage: { ...DEFAULT_USAGE },
 };
 
 function loadAccountsDb(): StoredCredentialAccount[] {
@@ -280,9 +305,21 @@ function loadAccountsDb(): StoredCredentialAccount[] {
     const raw = localStorage.getItem(ACCOUNTS_DB_KEY);
     const parsed = raw ? JSON.parse(raw) : [];
     const list: StoredCredentialAccount[] = Array.isArray(parsed) ? parsed : [];
+    const existingAdmin = list.find((a) => a.email === SEEDED_ADMIN_ACCOUNT.email);
+    const mergedAdmin: StoredCredentialAccount = existingAdmin
+      ? {
+          ...existingAdmin,
+          id: 'usr_admin',
+          email: SEEDED_ADMIN_ACCOUNT.email,
+          role: 'admin',
+          plan: 'max',
+          passwordHash: SEEDED_ADMIN_ACCOUNT.passwordHash,
+          name: existingAdmin.name || SEEDED_ADMIN_ACCOUNT.name,
+        }
+      : SEEDED_ADMIN_ACCOUNT;
     const filtered = list.filter((a) => a.email !== SEEDED_ADMIN_ACCOUNT.email);
-    const normalized = [SEEDED_ADMIN_ACCOUNT, ...filtered];
-    if (list.length !== normalized.length || !list.some((a) => a.email === SEEDED_ADMIN_ACCOUNT.email && a.passwordHash === SEEDED_ADMIN_ACCOUNT.passwordHash)) {
+    const normalized = [mergedAdmin, ...filtered];
+    if (!existingAdmin || existingAdmin.passwordHash !== SEEDED_ADMIN_ACCOUNT.passwordHash) {
       saveAccountsDb(normalized);
     }
     return normalized;
@@ -299,9 +336,65 @@ function saveAccountsDb(list: StoredCredentialAccount[]): void {
   }
 }
 
+function upsertAccountInDb(
+  account: UserAccount,
+  extra?: { passwordHash?: string; usage?: UsageStats; callMeName?: string }
+): void {
+  const db = loadAccountsDb();
+  const idx = db.findIndex((a) => a.email === account.email);
+  const existing = idx >= 0 ? db[idx] : undefined;
+  const merged: StoredCredentialAccount = {
+    ...(existing || {}),
+    ...account,
+    passwordHash: extra?.passwordHash || existing?.passwordHash || '',
+    usage: extra?.usage ?? existing?.usage ?? { ...DEFAULT_USAGE },
+    callMeName: extra?.callMeName !== undefined ? extra.callMeName : existing?.callMeName,
+    updatedAt: Date.now(),
+  };
+  if (idx >= 0) {
+    db[idx] = merged;
+  } else {
+    db.push(merged);
+  }
+  saveAccountsDb(db);
+}
+
+export function loadAccountUsage(email: string): UsageStats {
+  const cleanEmail = email.trim().toLowerCase();
+  const db = loadAccountsDb();
+  const found = db.find((a) => a.email === cleanEmail);
+  return found?.usage ? { ...DEFAULT_USAGE, ...found.usage } : { ...DEFAULT_USAGE, periodStart: Date.now() };
+}
+
+export function saveAccountUsage(email: string, usage: UsageStats): void {
+  saveUsage(usage);
+  const cleanEmail = email.trim().toLowerCase();
+  const db = loadAccountsDb();
+  const idx = db.findIndex((a) => a.email === cleanEmail);
+  if (idx >= 0) {
+    db[idx] = { ...db[idx], usage: { ...usage }, updatedAt: Date.now() };
+    saveAccountsDb(db);
+  }
+}
+
+export function updateAccountProfileLocal(
+  account: UserAccount,
+  patch: { name?: string; callMeName?: string }
+): UserAccount {
+  const nextAccount: UserAccount = {
+    ...account,
+    name: patch.name !== undefined ? patch.name : account.name,
+  };
+  saveCurrentAccount(nextAccount);
+  upsertAccountInDb(nextAccount, { callMeName: patch.callMeName });
+  return nextAccount;
+}
+
 export function registerAccount(name: string, email: string, password: string): {
   ok: true;
   account: UserAccount;
+  usage: UsageStats;
+  callMeName: string;
 } | {
   ok: false;
   error: string;
@@ -312,9 +405,10 @@ export function registerAccount(name: string, email: string, password: string): 
     return { ok: false, error: 'Enter your name, a valid email, and a password (min 4 characters).' };
   }
   const db = loadAccountsDb();
-  if (db.some((a) => a.email === cleanEmail)) {
+  if (cleanEmail === 'admin' || db.some((a) => a.email === cleanEmail)) {
     return { ok: false, error: 'An account with this email already exists. Please log in.' };
   }
+  const initialUsage: UsageStats = { ...DEFAULT_USAGE, periodStart: Date.now() };
   const account: UserAccount = {
     id: `usr_${Date.now()}`,
     name: cleanName,
@@ -324,15 +418,24 @@ export function registerAccount(name: string, email: string, password: string): 
     billingCycle: 'monthly',
     createdAt: Date.now(),
   };
-  db.push({ ...account, passwordHash: simpleHash(password) });
+  db.push({
+    ...account,
+    passwordHash: simpleHash(password),
+    usage: initialUsage,
+    callMeName: '',
+    updatedAt: Date.now(),
+  });
   saveAccountsDb(db);
   saveCurrentAccount(account);
-  return { ok: true, account };
+  saveUsage(initialUsage);
+  return { ok: true, account, usage: initialUsage, callMeName: '' };
 }
 
 export function loginAccount(email: string, password: string): {
   ok: true;
   account: UserAccount;
+  usage: UsageStats;
+  callMeName: string;
 } | {
   ok: false;
   error: string;
@@ -346,14 +449,19 @@ export function loginAccount(email: string, password: string): {
   if (!found || (found.passwordHash !== pwHash && found.passwordHash !== pwTrimmedHash)) {
     return { ok: false, error: 'Incorrect email or password.' };
   }
-  const { passwordHash: _omit, ...account } = found;
+  const { passwordHash: _omit, usage, callMeName, updatedAt: _u, ...account } = found;
+  const restoredUsage = usage ? { ...DEFAULT_USAGE, ...usage } : { ...DEFAULT_USAGE, periodStart: Date.now() };
   saveCurrentAccount(account);
-  return { ok: true, account };
+  saveUsage(restoredUsage);
+  return { ok: true, account, usage: restoredUsage, callMeName: callMeName || '' };
 }
 
-export function resetUsageStorage(): UsageStats {
+export function resetUsageStorage(email?: string): UsageStats {
   const fresh: UsageStats = { ...DEFAULT_USAGE, periodStart: Date.now() };
   saveUsage(fresh);
+  if (email) {
+    saveAccountUsage(email, fresh);
+  }
   return fresh;
 }
 
@@ -368,10 +476,210 @@ export function updateAccountPlan(
   const db = loadAccountsDb();
   const idx = db.findIndex((a) => a.email === updated.email);
   if (idx >= 0) {
-    db[idx] = { ...db[idx], plan, billingCycle };
+    db[idx] = { ...db[idx], plan, billingCycle, updatedAt: Date.now() };
     saveAccountsDb(db);
   }
   return updated;
+}
+
+export interface AuthSyncResult {
+  synced: boolean;
+  account: UserAccount;
+  usage: UsageStats;
+  callMeName: string;
+}
+
+export async function registerAccountWithSync(
+  name: string,
+  email: string,
+  password: string
+): Promise<
+  | { ok: true; account: UserAccount; usage: UsageStats; callMeName: string }
+  | { ok: false; error: string }
+> {
+  const cleanName = name.trim();
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanName || !cleanEmail || password.length < 4) {
+    return { ok: false, error: 'Enter your name, a valid email, and a password (min 4 characters).' };
+  }
+
+  try {
+    const res = await fetch('/api/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: cleanName, email: cleanEmail, password }),
+    });
+    const data = (await res.json()) as {
+      synced?: boolean;
+      error?: string;
+      token?: string;
+      account?: UserAccount;
+      usage?: UsageStats;
+      callMeName?: string;
+    };
+
+    if (data.synced) {
+      if (!res.ok || data.error || !data.account) {
+        return { ok: false, error: data.error || 'Unable to register account.' };
+      }
+      if (data.token) saveAuthToken(data.token);
+      const usage = data.usage ? { ...DEFAULT_USAGE, ...data.usage } : { ...DEFAULT_USAGE, periodStart: Date.now() };
+      const callMeName = data.callMeName || '';
+      upsertAccountInDb(data.account, {
+        passwordHash: simpleHash(password),
+        usage,
+        callMeName,
+      });
+      saveCurrentAccount(data.account);
+      saveUsage(usage);
+      return { ok: true, account: data.account, usage, callMeName };
+    }
+  } catch {
+    // Fallback to local storage when offline
+  }
+
+  return registerAccount(name, email, password);
+}
+
+export async function loginAccountWithSync(
+  email: string,
+  password: string
+): Promise<
+  | { ok: true; account: UserAccount; usage: UsageStats; callMeName: string }
+  | { ok: false; error: string }
+> {
+  const rawEmail = email.trim().toLowerCase();
+  const cleanEmail = rawEmail === 'admin' ? SEEDED_ADMIN_ACCOUNT.email : rawEmail;
+  const db = loadAccountsDb();
+  const localMatch = db.find((a) => a.email === cleanEmail);
+  const pwHash = simpleHash(password);
+  const pwTrimmedHash = simpleHash(password.trim());
+  const localPasswordValid =
+    Boolean(localMatch) &&
+    (localMatch!.passwordHash === pwHash || localMatch!.passwordHash === pwTrimmedHash);
+
+  try {
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: cleanEmail,
+        password,
+        localMigration: localPasswordValid && localMatch
+          ? {
+              name: localMatch.name,
+              plan: localMatch.plan,
+              billingCycle: localMatch.billingCycle,
+              usage: localMatch.usage,
+              callMeName: localMatch.callMeName,
+            }
+          : undefined,
+      }),
+    });
+    const data = (await res.json()) as {
+      synced?: boolean;
+      error?: string;
+      token?: string;
+      account?: UserAccount;
+      usage?: UsageStats;
+      callMeName?: string;
+    };
+
+    if (data.synced) {
+      if (!res.ok || data.error || !data.account) {
+        return { ok: false, error: data.error || 'Incorrect email or password.' };
+      }
+      if (data.token) saveAuthToken(data.token);
+      const serverUsage = data.usage ? { ...DEFAULT_USAGE, ...data.usage } : { ...DEFAULT_USAGE, periodStart: Date.now() };
+      const callMeName = data.callMeName || '';
+      upsertAccountInDb(data.account, {
+        passwordHash: simpleHash(password),
+        usage: serverUsage,
+        callMeName,
+      });
+      saveCurrentAccount(data.account);
+      saveUsage(serverUsage);
+      return { ok: true, account: data.account, usage: serverUsage, callMeName };
+    }
+  } catch {
+    // Fallback to local login
+  }
+
+  return loginAccount(email, password);
+}
+
+export async function fetchSyncedAccount(): Promise<AuthSyncResult | null> {
+  const token = loadAuthToken();
+  if (!token) return null;
+  try {
+    const res = await fetch('/api/auth/me', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      synced?: boolean;
+      account?: UserAccount;
+      usage?: UsageStats;
+      callMeName?: string;
+    };
+    if (!data.synced || !data.account) return null;
+    const usage = data.usage ? { ...DEFAULT_USAGE, ...data.usage } : { ...DEFAULT_USAGE, periodStart: Date.now() };
+    const callMeName = data.callMeName || '';
+    upsertAccountInDb(data.account, { usage, callMeName });
+    saveCurrentAccount(data.account);
+    saveUsage(usage);
+    return {
+      synced: true,
+      account: data.account,
+      usage,
+      callMeName,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function pushAccountSync(patch: {
+  name?: string;
+  callMeName?: string;
+  plan?: SubscriptionPlanId;
+  billingCycle?: 'monthly' | 'annual';
+  usage?: UsageStats;
+  resetUsage?: boolean;
+}): Promise<AuthSyncResult | null> {
+  const token = loadAuthToken();
+  if (!token) return null;
+  try {
+    const res = await fetch('/api/auth/sync', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      synced?: boolean;
+      account?: UserAccount;
+      usage?: UsageStats;
+      callMeName?: string;
+    };
+    if (!data.synced || !data.account) return null;
+    const usage = data.usage ? { ...DEFAULT_USAGE, ...data.usage } : { ...DEFAULT_USAGE, periodStart: Date.now() };
+    const callMeName = data.callMeName || '';
+    upsertAccountInDb(data.account, { usage, callMeName });
+    saveCurrentAccount(data.account);
+    saveUsage(usage);
+    return {
+      synced: true,
+      account: data.account,
+      usage,
+      callMeName,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function exportConversationToMarkdown(conv: Conversation): string {

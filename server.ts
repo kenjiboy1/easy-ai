@@ -1,5 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
+import crypto from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
@@ -242,12 +244,288 @@ function formatFriendlyError(err: unknown): string {
   return clean || 'Unexpected error while generating a response.';
 }
 
+interface SyncedUsage {
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalTokens: number;
+  messagesCount: number;
+  periodStart: number;
+}
+
+interface StoredSyncAccount {
+  id: string;
+  name: string;
+  email: string;
+  role: 'admin' | 'user';
+  plan: 'free' | 'pro' | 'max';
+  billingCycle: 'monthly' | 'annual';
+  createdAt: number;
+  updatedAt: number;
+  callMeName?: string;
+  passwordHash: string;
+  usage: SyncedUsage;
+}
+
+const ACCOUNTS_STORE_DIR = path.resolve(__dirname, '.data');
+const ACCOUNTS_STORE_PATH = path.join(ACCOUNTS_STORE_DIR, 'accounts.json');
+
+function emptyUsage(): SyncedUsage {
+  return {
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    totalTokens: 0,
+    messagesCount: 0,
+    periodStart: Date.now(),
+  };
+}
+
+function mergeUsageStats(existing: SyncedUsage, incoming?: Partial<SyncedUsage>, resetUsage?: boolean): SyncedUsage {
+  if (resetUsage) return emptyUsage();
+  if (!incoming) return existing;
+  const totalInputTokens = Math.max(existing.totalInputTokens || 0, Number(incoming.totalInputTokens) || 0);
+  const totalOutputTokens = Math.max(existing.totalOutputTokens || 0, Number(incoming.totalOutputTokens) || 0);
+  const totalTokens = Math.max(
+    existing.totalTokens || 0,
+    Number(incoming.totalTokens) || 0,
+    totalInputTokens + totalOutputTokens
+  );
+  return {
+    totalInputTokens,
+    totalOutputTokens,
+    totalTokens,
+    messagesCount: Math.max(existing.messagesCount || 0, Number(incoming.messagesCount) || 0),
+    periodStart: existing.periodStart || Number(incoming.periodStart) || Date.now(),
+  };
+}
+
+function sha256Hex(text: string): string {
+  return crypto.createHash('sha256').update(text).digest('hex');
+}
+
+function getAuthSecret(): string {
+  return (process.env.AUTH_SECRET || process.env.GEMINI_API_KEY || 'easyai-server-sync-secret').trim();
+}
+
+function signSessionToken(email: string): string {
+  const payloadB64 = Buffer.from(JSON.stringify({ email, iat: Date.now() })).toString('base64url');
+  const sigB64 = crypto.createHmac('sha256', getAuthSecret()).update(payloadB64).digest('base64url');
+  return `${payloadB64}.${sigB64}`;
+}
+
+function verifySessionToken(token: string): string | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  const expected = crypto.createHmac('sha256', getAuthSecret()).update(payloadB64).digest('base64url');
+  const sigBuf = Buffer.from(sigB64);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as { email?: string };
+    return typeof parsed.email === 'string' ? parsed.email : null;
+  } catch {
+    return null;
+  }
+}
+
+function readAccountsStore(): Record<string, StoredSyncAccount> {
+  let map: Record<string, StoredSyncAccount> = {};
+  try {
+    if (fs.existsSync(ACCOUNTS_STORE_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(ACCOUNTS_STORE_PATH, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        map = parsed as Record<string, StoredSyncAccount>;
+      }
+    }
+  } catch {
+    map = {};
+  }
+  if (!map['admin@easyai.app']) {
+    map['admin@easyai.app'] = {
+      id: 'usr_admin',
+      name: 'EasyAI Admin',
+      email: 'admin@easyai.app',
+      role: 'admin',
+      plan: 'max',
+      billingCycle: 'monthly',
+      createdAt: 1735689600000,
+      updatedAt: Date.now(),
+      callMeName: '',
+      passwordHash: sha256Hex('EasyAI-Admin!26'),
+      usage: emptyUsage(),
+    };
+    writeAccountsStore(map);
+  }
+  return map;
+}
+
+function writeAccountsStore(map: Record<string, StoredSyncAccount>): void {
+  try {
+    if (!fs.existsSync(ACCOUNTS_STORE_DIR)) {
+      fs.mkdirSync(ACCOUNTS_STORE_DIR, { recursive: true });
+    }
+    fs.writeFileSync(ACCOUNTS_STORE_PATH, JSON.stringify(map, null, 2), 'utf8');
+  } catch {
+    // Ignore store write errors
+  }
+}
+
+function stripPassword(acc: StoredSyncAccount) {
+  const { passwordHash: _omit, usage, callMeName, ...account } = acc;
+  return {
+    account,
+    usage: usage || emptyUsage(),
+    callMeName: callMeName || '',
+  };
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+    res.json({ ok: true, sync: true });
+  });
+
+  app.post('/api/auth/register', (req, res) => {
+    const body = (req.body || {}) as {
+      name?: string;
+      email?: string;
+      password?: string;
+      usage?: Partial<SyncedUsage>;
+      callMeName?: string;
+    };
+    const cleanName = String(body.name || '').trim();
+    const cleanEmail = String(body.email || '').trim().toLowerCase();
+    const password = String(body.password || '');
+    if (!cleanName || !cleanEmail || password.length < 4) {
+      res.status(400).json({ synced: true, error: 'Enter your name, a valid email, and a password (min 4 characters).' });
+      return;
+    }
+    const store = readAccountsStore();
+    if (cleanEmail === 'admin' || store[cleanEmail]) {
+      res.status(409).json({ synced: true, error: 'An account with this email already exists. Please log in.' });
+      return;
+    }
+    const now = Date.now();
+    const acc: StoredSyncAccount = {
+      id: `usr_${now}`,
+      name: cleanName,
+      email: cleanEmail,
+      role: 'user',
+      plan: 'free',
+      billingCycle: 'monthly',
+      createdAt: now,
+      updatedAt: now,
+      callMeName: String(body.callMeName || '').trim(),
+      passwordHash: sha256Hex(password),
+      usage: mergeUsageStats(emptyUsage(), body.usage),
+    };
+    store[cleanEmail] = acc;
+    writeAccountsStore(store);
+    res.json({ synced: true, token: signSessionToken(cleanEmail), ...stripPassword(acc) });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const body = (req.body || {}) as {
+      email?: string;
+      password?: string;
+      localMigration?: {
+        name?: string;
+        plan?: 'free' | 'pro' | 'max';
+        billingCycle?: 'monthly' | 'annual';
+        usage?: Partial<SyncedUsage>;
+        callMeName?: string;
+      };
+    };
+    const rawEmail = String(body.email || '').trim().toLowerCase();
+    const cleanEmail = rawEmail === 'admin' ? 'admin@easyai.app' : rawEmail;
+    const password = String(body.password || '');
+    const pwHash = sha256Hex(password);
+    const pwTrimHash = sha256Hex(password.trim());
+
+    const store = readAccountsStore();
+    let acc = store[cleanEmail];
+    if (!acc && body.localMigration && cleanEmail && password.length >= 4) {
+      const now = Date.now();
+      acc = {
+        id: `usr_${now}`,
+        name: String(body.localMigration.name || cleanEmail.split('@')[0] || 'User').trim(),
+        email: cleanEmail,
+        role: 'user',
+        plan: body.localMigration.plan || 'free',
+        billingCycle: body.localMigration.billingCycle || 'monthly',
+        createdAt: now,
+        updatedAt: now,
+        callMeName: String(body.localMigration.callMeName || '').trim(),
+        passwordHash: pwHash,
+        usage: mergeUsageStats(emptyUsage(), body.localMigration.usage),
+      };
+      store[cleanEmail] = acc;
+      writeAccountsStore(store);
+    }
+
+    if (!acc || (acc.passwordHash !== pwHash && acc.passwordHash !== pwTrimHash)) {
+      res.status(401).json({ synced: true, error: 'Incorrect email or password.' });
+      return;
+    }
+
+    res.json({ synced: true, token: signSessionToken(cleanEmail), ...stripPassword(acc) });
+  });
+
+  app.get('/api/auth/me', (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const authedEmail = bearer ? verifySessionToken(bearer) : null;
+    if (!authedEmail) {
+      res.status(401).json({ synced: true, error: 'Unauthorized.' });
+      return;
+    }
+    const store = readAccountsStore();
+    const acc = store[authedEmail];
+    if (!acc) {
+      res.status(404).json({ synced: true, error: 'Account not found.' });
+      return;
+    }
+    res.json({ synced: true, ...stripPassword(acc) });
+  });
+
+  app.post('/api/auth/sync', (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const authedEmail = bearer ? verifySessionToken(bearer) : null;
+    if (!authedEmail) {
+      res.status(401).json({ synced: true, error: 'Unauthorized.' });
+      return;
+    }
+    const store = readAccountsStore();
+    const current = store[authedEmail];
+    if (!current) {
+      res.status(404).json({ synced: true, error: 'Account not found.' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      name?: string;
+      callMeName?: string;
+      plan?: 'free' | 'pro' | 'max';
+      billingCycle?: 'monthly' | 'annual';
+      usage?: Partial<SyncedUsage>;
+      resetUsage?: boolean;
+    };
+    const updated: StoredSyncAccount = {
+      ...current,
+      name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : current.name,
+      callMeName: typeof body.callMeName === 'string' ? body.callMeName.trim() : current.callMeName || '',
+      plan: body.plan || current.plan,
+      billingCycle: body.billingCycle || current.billingCycle,
+      usage: mergeUsageStats(current.usage || emptyUsage(), body.usage, body.resetUsage),
+      updatedAt: Date.now(),
+    };
+    store[authedEmail] = updated;
+    writeAccountsStore(store);
+    res.json({ synced: true, ...stripPassword(updated) });
   });
 
   app.post('/api/chat', async (req, res) => {
@@ -413,6 +691,48 @@ async function startServer() {
     } catch {
       res.json({ title: 'New conversation' });
     }
+  });
+
+  const resolveDesktopExeSource = (): { type: 'url' | 'file'; value: string } | null => {
+    const remoteExeUrl = (process.env.DESKTOP_EXE_URL || '').trim();
+    if (remoteExeUrl) {
+      return { type: 'url', value: remoteExeUrl };
+    }
+    const candidates = [
+      path.resolve(__dirname, 'public', 'downloads', 'EasyAI.exe'),
+      path.resolve(__dirname, 'desktop', 'release', 'EasyAI.exe'),
+      path.resolve(__dirname, 'desktop', 'release', 'EasyAI-Setup.exe'),
+      path.resolve(__dirname, 'desktop', 'release', 'EasyAI-1.0.0-x64-portable.exe'),
+      path.resolve(__dirname, 'desktop', 'release', 'EasyAI-1.0.0-x64-nsis.exe'),
+    ];
+    for (const filePath of candidates) {
+      if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+        return { type: 'file', value: filePath };
+      }
+    }
+    return null;
+  };
+
+  app.get('/api/desktop-download/info', (_req, res) => {
+    const source = resolveDesktopExeSource();
+    res.json({
+      available: Boolean(source),
+      filename: 'EasyAI.exe',
+      url: source ? '/api/desktop-download' : null,
+    });
+  });
+
+  app.get('/api/desktop-download', (_req, res) => {
+    const source = resolveDesktopExeSource();
+    if (!source) {
+      res.status(404).json({ error: 'Windows .exe installer is not published yet.' });
+      return;
+    }
+    if (source.type === 'url') {
+      res.redirect(302, source.value);
+      return;
+    }
+    res.download(source.value, 'EasyAI.exe');
   });
 
   if (process.env.NODE_ENV !== 'production') {

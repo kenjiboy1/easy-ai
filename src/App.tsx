@@ -39,20 +39,27 @@ import {
 } from './types/chat';
 import { collectConversationArtifacts } from './utils/artifacts';
 import {
+  DEFAULT_USAGE,
   exportConversationToMarkdown,
+  fetchSyncedAccount,
+  loadAccountUsage,
   loadConversations,
   loadCurrentAccount,
   loadPreferences,
   loadProjects,
   loadUsage,
   PLAN_CATALOG,
+  pushAccountSync,
   resetUsageStorage,
+  saveAccountUsage,
+  saveAuthToken,
   saveConversations,
   saveCurrentAccount,
   savePreferences,
   saveProjects,
   saveUsage,
   updateAccountPlan,
+  updateAccountProfileLocal,
 } from './utils/storage';
 import { extractZipAttachment } from './utils/zip';
 
@@ -142,7 +149,13 @@ export default function App() {
   const [conversations, setConversations] = useState<Conversation[]>(() => loadConversations());
   const [projects, setProjects] = useState<Project[]>(() => loadProjects());
   const [account, setAccount] = useState<UserAccount | null>(() => loadCurrentAccount());
-  const [usage, setUsage] = useState<UsageStats>(() => loadUsage());
+  const [usage, setUsage] = useState<UsageStats>(() => {
+    const curAcc = loadCurrentAccount();
+    const sessionUsage = loadUsage();
+    if (!curAcc) return sessionUsage;
+    const accUsage = loadAccountUsage(curAcc.email);
+    return accUsage.totalTokens > sessionUsage.totalTokens ? accUsage : sessionUsage;
+  });
 
   const [activeConversationId, setActiveConversationId] = useState<string | null>(() => {
     const saved = loadConversations();
@@ -181,6 +194,22 @@ export default function App() {
   const abortControllerRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const autoOpenedMessageRef = useRef<Set<string>>(new Set());
+  const lastProfileEditRef = useRef<number>(0);
+  const profileSyncTimerRef = useRef<number | null>(null);
+
+  const scheduleProfileSync = useCallback(
+    (patch: { name?: string; callMeName?: string }) => {
+      lastProfileEditRef.current = Date.now();
+      if (profileSyncTimerRef.current !== null) {
+        window.clearTimeout(profileSyncTimerRef.current);
+      }
+      profileSyncTimerRef.current = window.setTimeout(() => {
+        profileSyncTimerRef.current = null;
+        void pushAccountSync(patch);
+      }, 400);
+    },
+    []
+  );
 
   // Sync dark class on <html>
   useEffect(() => {
@@ -191,6 +220,78 @@ export default function App() {
       root.classList.remove('dark');
     }
   }, [preferences.theme]);
+
+  // Live cross-device / website <-> desktop app sync for name, plan, and tokens
+  useEffect(() => {
+    if (!account) return;
+    let cancelled = false;
+
+    const pullSync = async () => {
+      if (cancelled || Date.now() - lastProfileEditRef.current < 2500) return;
+      const synced = await fetchSyncedAccount();
+      if (cancelled || !synced || Date.now() - lastProfileEditRef.current < 2500) return;
+
+      setAccount((prev) => {
+        if (!prev || prev.email !== synced.account.email) return prev;
+        if (
+          prev.name === synced.account.name &&
+          prev.plan === synced.account.plan &&
+          prev.billingCycle === synced.account.billingCycle &&
+          prev.role === synced.account.role
+        ) {
+          return prev;
+        }
+        return synced.account;
+      });
+
+      setPreferences((prev) => {
+        const nextUserName = synced.account.name || prev.userName;
+        const nextCallMe = synced.callMeName !== undefined ? synced.callMeName : prev.callMeName;
+        if (prev.userName === nextUserName && prev.callMeName === nextCallMe) {
+          return prev;
+        }
+        return {
+          ...prev,
+          userName: nextUserName,
+          callMeName: nextCallMe,
+        };
+      });
+
+      setUsage((prev) => {
+        if (
+          prev.totalTokens === synced.usage.totalTokens &&
+          prev.totalInputTokens === synced.usage.totalInputTokens &&
+          prev.totalOutputTokens === synced.usage.totalOutputTokens &&
+          prev.messagesCount === synced.usage.messagesCount
+        ) {
+          return prev;
+        }
+        return synced.usage;
+      });
+    };
+
+    void pullSync();
+    const onFocus = () => void pullSync();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void pullSync();
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void pullSync();
+      }
+    }, 8000);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(interval);
+    };
+  }, [account?.email]);
 
   // Ctrl+, / Cmd+, shortcut to open Settings
   useEffect(() => {
@@ -221,7 +322,10 @@ export default function App() {
 
   useEffect(() => {
     saveUsage(usage);
-  }, [usage]);
+    if (account?.email) {
+      saveAccountUsage(account.email, usage);
+    }
+  }, [usage, account?.email]);
 
   const activeConversation = useMemo(
     () => conversations.find((c) => c.id === activeConversationId) || null,
@@ -495,13 +599,20 @@ export default function App() {
           updateAssistant({ usage: finalUsage });
         }
 
-        setUsage((prev) => ({
-          ...prev,
-          totalInputTokens: prev.totalInputTokens + finalUsage.inputTokens,
-          totalOutputTokens: prev.totalOutputTokens + finalUsage.outputTokens,
-          totalTokens: prev.totalTokens + finalUsage.totalTokens,
-          messagesCount: prev.messagesCount + 1,
-        }));
+        setUsage((prev) => {
+          const nextUsage: UsageStats = {
+            ...prev,
+            totalInputTokens: prev.totalInputTokens + finalUsage.inputTokens,
+            totalOutputTokens: prev.totalOutputTokens + finalUsage.outputTokens,
+            totalTokens: prev.totalTokens + finalUsage.totalTokens,
+            messagesCount: prev.messagesCount + 1,
+          };
+          if (account?.email) {
+            saveAccountUsage(account.email, nextUsage);
+          }
+          void pushAccountSync({ usage: nextUsage });
+          return nextUsage;
+        });
       } catch (err: unknown) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           // User stopped generation
@@ -529,6 +640,7 @@ export default function App() {
     [
       extendedThinking,
       webSearch,
+      account?.email,
       account?.name,
       preferences.userName,
       preferences.callMeName,
@@ -809,6 +921,7 @@ export default function App() {
       if (!account) return;
       const updated = updateAccountPlan(account, plan, billingCycle);
       setAccount(updated);
+      void pushAccountSync({ plan, billingCycle });
     },
     [account]
   );
@@ -819,10 +932,15 @@ export default function App() {
       abortControllerRef.current = null;
       setStreamingConvId(null);
     }
+    if (account?.email) {
+      saveAccountUsage(account.email, usage);
+    }
+    saveAuthToken(null);
     saveCurrentAccount(null);
     setAccount(null);
-    const freshUsage = resetUsageStorage();
-    setUsage(freshUsage);
+    const clearedSessionUsage = { ...DEFAULT_USAGE, periodStart: Date.now() };
+    saveUsage(clearedSessionUsage);
+    setUsage(clearedSessionUsage);
     setSettingsModalTab(null);
     setProjectsModalOpen(false);
     setArtifactsLibraryOpen(false);
@@ -830,7 +948,7 @@ export default function App() {
     setHelpModalOpen(false);
     setDownloadsModalOpen(false);
     setAuthModalMode('login');
-  }, []);
+  }, [account?.email, usage]);
 
   const handleUpdatePreferences = useCallback(
     (updater: (prev: UserPreferences) => UserPreferences) => {
@@ -838,10 +956,14 @@ export default function App() {
         const next = updater(prev);
         setWebSearch(next.plugins.webSearch);
         setExtendedThinking(next.plugins.extendedThinking);
+        if (account && next.callMeName !== prev.callMeName) {
+          updateAccountProfileLocal(account, { callMeName: next.callMeName });
+          scheduleProfileSync({ callMeName: next.callMeName });
+        }
         return next;
       });
     },
-    []
+    [account, scheduleProfileSync]
   );
 
   const isEmptyHome = !activeConversation || activeConversation.messages.length === 0;
@@ -1208,12 +1330,16 @@ export default function App() {
           onUpdatePreferences={handleUpdatePreferences}
           onUpdateAccountName={(name) => {
             if (!account) return;
-            const nextAcc = { ...account, name };
+            const nextAcc = updateAccountProfileLocal(account, { name });
             setAccount(nextAcc);
-            saveCurrentAccount(nextAcc);
+            scheduleProfileSync({ name });
           }}
           onSelectPlan={handleSelectPlan}
-          onResetUsage={() => setUsage(resetUsageStorage())}
+          onResetUsage={() => {
+            const fresh = resetUsageStorage(account?.email);
+            setUsage(fresh);
+            void pushAccountSync({ usage: fresh, resetUsage: true });
+          }}
           onClearAllChats={() => {
             setConversations([]);
             setActiveConversationId(null);
@@ -1222,19 +1348,32 @@ export default function App() {
           }}
           onLogout={handleLogout}
           onOpenAuth={(mode) => setAuthModalMode(mode)}
-          onClose={() => setSettingsModalTab(null)}
+          onClose={() => {
+            if (account && profileSyncTimerRef.current !== null) {
+              window.clearTimeout(profileSyncTimerRef.current);
+              profileSyncTimerRef.current = null;
+              void pushAccountSync({
+                name: account.name,
+                callMeName: preferences.callMeName,
+              });
+            }
+            setSettingsModalTab(null);
+          }}
         />
       )}
 
       {(!account || authModalMode) && (
         <AuthModal
           initialMode={authModalMode ?? 'login'}
-          onSuccess={(acc) => {
+          onSuccess={({ account: acc, usage: restoredUsage, callMeName }) => {
             setAccount(acc);
+            setUsage(restoredUsage);
             setAuthModalMode(null);
-            if (!preferences.userName) {
-              setPreferences((p) => ({ ...p, userName: acc.name }));
-            }
+            setPreferences((p) => ({
+              ...p,
+              userName: acc.name || p.userName,
+              callMeName: callMeName || p.callMeName,
+            }));
           }}
         />
       )}
@@ -1260,7 +1399,12 @@ export default function App() {
 
       {helpModalOpen && <HelpModal onClose={() => setHelpModalOpen(false)} />}
 
-      {downloadsModalOpen && <DownloadAppsModal onClose={() => setDownloadsModalOpen(false)} />}
+      {downloadsModalOpen && (
+        <DownloadAppsModal
+          isAdmin={account?.role === 'admin'}
+          onClose={() => setDownloadsModalOpen(false)}
+        />
+      )}
     </div>
   );
 }

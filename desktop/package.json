@@ -6,7 +6,8 @@
   "private": true,
   "scripts": {
     "start": "electron .",
-    "dist:win": "electron-builder --win"
+    "dist:win": "electron-builder --win",
+    "dist:win:nosign": "electron-builder --win -c.win.signAndEditExecutable=false"
   },
   "build": {
     "appId": "app.easyai.desktop",
@@ -18,14 +19,12 @@
       "main.cjs",
       "preload.cjs",
       "desktop-config.json",
-      "icon.png",
+      "icon.png"
+    ],
+    "extraResources": [
       {
-        "from": "../dist",
-        "to": "dist",
-        "filter": [
-          "**/*",
-          "!_worker.js"
-        ]
+        "from": "web",
+        "to": "web"
       }
     ],
     "win": {
@@ -43,10 +42,13 @@
           ]
         }
       ],
-      "icon": "icon.png",
-      "artifactName": "${productName}-${version}-${arch}-${target}.${ext}"
+      "icon": "icon.png"
+    },
+    "portable": {
+      "artifactName": "EasyAI.exe"
     },
     "nsis": {
+      "artifactName": "EasyAI-Setup.exe",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,

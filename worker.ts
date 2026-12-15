@@ -712,7 +712,7 @@ async function deliverEmail(
 ): Promise<void> {
   const resendKey = (env.RESEND_API_KEY || '').trim();
   if (resendKey) {
-    const from = (env.EMAIL_FROM || '').trim() || 'EasyAI <onboarding@resend.dev>';
+    const from = (env.EMAIL_FROM || '').trim() || 'EasyAI <support@easyaicode.nl>';
     const resp = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: {
@@ -730,7 +730,7 @@ async function deliverEmail(
 
   const sendgridKey = (env.SENDGRID_API_KEY || '').trim();
   if (sendgridKey) {
-    const fromParsed = parseFromAddress((env.EMAIL_FROM || '').trim() || 'EasyAI <no-reply@easyai.app>');
+    const fromParsed = parseFromAddress((env.EMAIL_FROM || '').trim() || 'EasyAI <support@easyaicode.nl>');
     const resp = await fetch('https://api.sendgrid.com/v3/mail/send', {
       method: 'POST',
       headers: {
@@ -756,7 +756,7 @@ async function deliverEmail(
 
   const brevoKey = (env.BREVO_API_KEY || '').trim();
   if (brevoKey) {
-    const fromParsed = parseFromAddress((env.EMAIL_FROM || '').trim() || 'EasyAI <no-reply@easyai.app>');
+    const fromParsed = parseFromAddress((env.EMAIL_FROM || '').trim() || 'EasyAI <support@easyaicode.nl>');
     const resp = await fetch('https://api.brevo.com/v3/smtp/email', {
       method: 'POST',
       headers: {
@@ -979,9 +979,10 @@ export default {
           );
         }
         try {
-          const body = (await request.json().catch(() => ({}))) as { email?: string };
+          const body = (await request.json().catch(() => ({}))) as { email?: string; name?: string };
           const rawEmail = String(body.email || '').trim().toLowerCase();
           const cleanEmail = rawEmail === 'admin' ? OWNER_EMAIL : rawEmail;
+          const providedName = String(body.name || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 80);
           if (!cleanEmail || cleanEmail.length > 254) {
             return Response.json({ synced: true, sent: false, error: 'Enter a valid email address.' }, { status: 400 });
           }
@@ -1010,7 +1011,12 @@ export default {
                 );
                 const resetUrl = `${resolveTrustedOrigin(url, env)}/?reset_token=${encodeURIComponent(resetToken)}`;
                 try {
-                  await sendPasswordResetEmail(env, recipientEmail, acc.name, resetUrl);
+                  await sendPasswordResetEmail(
+                    env,
+                    recipientEmail,
+                    acc.name || providedName || 'there',
+                    resetUrl
+                  );
                   await kv.put(
                     `acc:${cleanEmail}`,
                     JSON.stringify({
@@ -1048,7 +1054,7 @@ export default {
               );
               const resetUrl = `${resolveTrustedOrigin(url, env)}/?reset_token=${encodeURIComponent(resetToken)}`;
               try {
-                await sendPasswordResetEmail(env, cleanEmail, cleanEmail.split('@')[0] || 'there', resetUrl);
+                await sendPasswordResetEmail(env, cleanEmail, providedName || 'there', resetUrl);
                 if (recentLocalResetEmails.size > 500) {
                   recentLocalResetEmails.clear();
                 }

@@ -669,7 +669,7 @@ async function deliverEmail(
 ): Promise<void> {
   const resendKey = (process.env.RESEND_API_KEY || '').trim();
   if (resendKey) {
-    const from = (process.env.EMAIL_FROM || '').trim() || 'EasyAI <onboarding@resend.dev>';
+    const from = (process.env.EMAIL_FROM || '').trim() || 'EasyAI <support@easyaicode.nl>';
     const resp = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: {
@@ -687,7 +687,7 @@ async function deliverEmail(
 
   const sendgridKey = (process.env.SENDGRID_API_KEY || '').trim();
   if (sendgridKey) {
-    const fromParsed = parseFromAddress((process.env.EMAIL_FROM || '').trim() || 'EasyAI <no-reply@easyai.app>');
+    const fromParsed = parseFromAddress((process.env.EMAIL_FROM || '').trim() || 'EasyAI <support@easyaicode.nl>');
     const resp = await fetch('https://api.sendgrid.com/v3/mail/send', {
       method: 'POST',
       headers: {
@@ -713,7 +713,7 @@ async function deliverEmail(
 
   const brevoKey = (process.env.BREVO_API_KEY || '').trim();
   if (brevoKey) {
-    const fromParsed = parseFromAddress((process.env.EMAIL_FROM || '').trim() || 'EasyAI <no-reply@easyai.app>');
+    const fromParsed = parseFromAddress((process.env.EMAIL_FROM || '').trim() || 'EasyAI <support@easyaicode.nl>');
     const resp = await fetch('https://api.brevo.com/v3/smtp/email', {
       method: 'POST',
       headers: {

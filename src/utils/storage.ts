@@ -1080,11 +1080,19 @@ export async function requestPasswordResetEmail(email: string): Promise<{
   if (!cleanEmail) {
     return { ok: false, sent: false, error: 'Enter your email address.' };
   }
+  const targetEmail = cleanEmail === 'admin' ? OWNER_EMAIL : cleanEmail;
+  const currentAcc = loadCurrentAccount();
+  const db = loadAccountsDb();
+  const localMatch =
+    (currentAcc && currentAcc.email.toLowerCase() === targetEmail ? currentAcc : null) ||
+    db.find((a) => a.email.toLowerCase() === targetEmail);
+  const accountName = localMatch?.name?.trim() || undefined;
+
   try {
     const res = await fetch('/api/auth/request-password-reset', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: cleanEmail }),
+      body: JSON.stringify({ email: cleanEmail, name: accountName }),
     });
     const rawText = await res.text();
     type RequestResetPayload = {

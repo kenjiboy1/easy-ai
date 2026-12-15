@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   Briefcase,
+  Camera,
   Check,
   Code2,
   Copy,
@@ -15,6 +16,7 @@ import {
   Heart,
   KeyRound,
   Laptop,
+  Lock,
   Mail,
   MessageSquarePlus,
   MonitorSmartphone,
@@ -367,6 +369,55 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
   );
 };
 
+const ALLOWED_AVATAR_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+]);
+
+async function resizeAvatarImage(file: File): Promise<string> {
+  if (!ALLOWED_AVATAR_MIME_TYPES.has(file.type)) {
+    throw new Error('Please choose a PNG, JPG, WebP, or GIF image.');
+  }
+  if (file.size > 10 * 1024 * 1024) {
+    throw new Error('Image file must be 10 MB or smaller.');
+  }
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not read that image file.'));
+      el.src = objectUrl;
+    });
+    const side = Math.min(img.naturalWidth || img.width, img.naturalHeight || img.height);
+    if (!side || side <= 0) {
+      throw new Error('Image dimensions could not be read.');
+    }
+    const sx = Math.max(0, Math.floor(((img.naturalWidth || img.width) - side) / 2));
+    const sy = Math.max(0, Math.floor(((img.naturalHeight || img.height) - side) / 2));
+    const canvas = document.createElement('canvas');
+    canvas.width = 192;
+    canvas.height = 192;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Image editor is unavailable in this browser.');
+    }
+    ctx.drawImage(img, sx, sy, side, side, 0, 0, 192, 192);
+    let dataUrl = canvas.toDataURL('image/jpeg', 0.86);
+    if (dataUrl.length > 180_000) {
+      dataUrl = canvas.toDataURL('image/jpeg', 0.7);
+    }
+    if (dataUrl.length > 195_000) {
+      throw new Error('Compressed photo is still too large. Try a smaller image.');
+    }
+    return dataUrl;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 interface UserBaseRowProps {
   entry: AdminManagedUser;
   onSave: (
@@ -398,7 +449,7 @@ const UserBaseRow: React.FC<UserBaseRowProps> = ({ entry, onSave }) => {
   const [newPasswordInput, setNewPasswordInput] = useState('');
   const [showNewPassword, setShowNewPassword] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [savedNotice, setSavedNotice] = useState(false);
+  const [savedText, setSavedText] = useState<string | null>(null);
   const [rowError, setRowError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -436,15 +487,26 @@ const UserBaseRow: React.FC<UserBaseRowProps> = ({ entry, onSave }) => {
     parsedUsed !== (entry.usage.totalTokens || 0) ||
     newPasswordInput.length > 0;
 
+  const adjustTokenLimit = (delta: number) => {
+    const next = Math.max(0, effectiveLimit + delta);
+    setLimitInput(String(next));
+  };
+
+  const adjustTokensUsed = (delta: number) => {
+    const next = Math.max(0, parsedUsed + delta);
+    setUsedInput(String(next));
+  };
+
   const handleSave = async () => {
     if (saving) return;
     if (newPasswordInput.length > 0 && newPasswordInput.length < 4) {
       setRowError('New password must be at least 4 characters.');
       return;
     }
+    const hadPasswordUpdate = newPasswordInput.length >= 4;
     setSaving(true);
     setRowError(null);
-    setSavedNotice(false);
+    setSavedText(null);
     try {
       const res = await onSave(entry.account.email, {
         role: isOwner ? 'admin' : role,
@@ -452,14 +514,14 @@ const UserBaseRow: React.FC<UserBaseRowProps> = ({ entry, onSave }) => {
         billingCycle,
         customTokenLimit: parsedLimit,
         totalTokens: parsedUsed,
-        newPassword: newPasswordInput.length >= 4 ? newPasswordInput : undefined,
+        newPassword: hadPasswordUpdate ? newPasswordInput : undefined,
       });
       if (!res.ok) {
         setRowError(res.error || 'Could not save changes.');
       } else {
         setNewPasswordInput('');
-        setSavedNotice(true);
-        window.setTimeout(() => setSavedNotice(false), 1800);
+        setSavedText(hadPasswordUpdate ? 'Saved & password updated' : 'Saved & synced');
+        window.setTimeout(() => setSavedText(null), 2200);
       }
     } finally {
       setSaving(false);
@@ -472,9 +534,17 @@ const UserBaseRow: React.FC<UserBaseRowProps> = ({ entry, onSave }) => {
     <div className="p-4 rounded-xl border border-[#1A1917]/10 dark:border-[#FFFFFF]/10 bg-white dark:bg-[#202229] space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="w-9 h-9 rounded-full bg-gradient-to-br from-[#2563EB] to-[#06B6D4] text-white flex items-center justify-center text-xs font-semibold shrink-0">
-            {(entry.account.name?.[0] || entry.account.email[0] || 'U').toUpperCase()}
-          </div>
+          {entry.account.avatarUrl ? (
+            <img
+              src={entry.account.avatarUrl}
+              alt={entry.account.name || entry.account.email}
+              className="w-9 h-9 rounded-full object-cover shrink-0 border border-[#1A1917]/10 dark:border-[#FFFFFF]/10"
+            />
+          ) : (
+            <div className="w-9 h-9 rounded-full bg-gradient-to-br from-[#2563EB] to-[#06B6D4] text-white flex items-center justify-center text-xs font-semibold shrink-0">
+              {(entry.account.name?.[0] || entry.account.email[0] || 'U').toUpperCase()}
+            </div>
+          )}
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <p className="text-sm font-semibold text-[#1A1917] dark:text-[#F4F3EF] truncate">
@@ -484,9 +554,13 @@ const UserBaseRow: React.FC<UserBaseRowProps> = ({ entry, onSave }) => {
                 className={`text-[11px] font-medium px-2 py-0.5 rounded-md border ${
                   role === 'admin' || role === 'co_founder'
                     ? 'border-[#2563EB]/30 bg-[#2563EB]/10 text-[#2563EB] dark:text-[#38BDF8]'
-                    : role === 'support'
-                      ? 'border-[#10B981]/30 bg-[#10B981]/10 text-[#059669] dark:text-[#34D399]'
-                      : 'border-[#1A1917]/12 dark:border-[#FFFFFF]/12 text-[#6E6A63] dark:text-[#9CA3AF]'
+                    : role === 'mod'
+                      ? 'border-[#7C3AED]/30 bg-[#7C3AED]/10 text-[#7C3AED] dark:text-[#A78BFA]'
+                      : role === 'staff'
+                        ? 'border-[#0284C7]/30 bg-[#0284C7]/10 text-[#0284C7] dark:text-[#38BDF8]'
+                        : role === 'support'
+                          ? 'border-[#10B981]/30 bg-[#10B981]/10 text-[#059669] dark:text-[#34D399]'
+                          : 'border-[#1A1917]/12 dark:border-[#FFFFFF]/12 text-[#6E6A63] dark:text-[#9CA3AF]'
                 }`}
               >
                 {roleBadgeText}
@@ -523,6 +597,8 @@ const UserBaseRow: React.FC<UserBaseRowProps> = ({ entry, onSave }) => {
             className="w-full px-3 py-1.5 rounded-lg border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#FAF9F5] dark:bg-[#17191F] text-xs text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB] disabled:opacity-60 cursor-pointer"
           >
             <option value="user">User</option>
+            <option value="mod">Mod</option>
+            <option value="staff">Staff</option>
             <option value="support">Support</option>
             <option value="admin">Admin</option>
             <option value="co_founder">Co-Founder</option>
@@ -558,7 +634,7 @@ const UserBaseRow: React.FC<UserBaseRowProps> = ({ entry, onSave }) => {
         <div>
           <div className="flex items-center justify-between mb-1">
             <label className="text-[11px] font-medium text-[#6E6A63] dark:text-[#8B8F9A]">
-              Token allowance (empty = plan default)
+              Token allowance (higher or lower)
             </label>
             {limitInput !== '' && (
               <button
@@ -579,11 +655,24 @@ const UserBaseRow: React.FC<UserBaseRowProps> = ({ entry, onSave }) => {
             placeholder={`Plan default (${PLAN_CATALOG[plan].monthlyTokenLimit.toLocaleString()})`}
             className="w-full px-3 py-1.5 rounded-lg border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#FAF9F5] dark:bg-[#17191F] text-xs font-mono-tabular text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
           />
-          <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+          <div className="flex flex-wrap items-center gap-1 mt-1.5">
+            {[
+              { label: '-100k', delta: -100_000 },
+              { label: '-50k', delta: -50_000 },
+              { label: '+50k', delta: 50_000 },
+              { label: '+500k', delta: 500_000 },
+            ].map((stepBtn) => (
+              <button
+                key={stepBtn.label}
+                type="button"
+                onClick={() => adjustTokenLimit(stepBtn.delta)}
+                className="px-2 py-0.5 rounded border border-[#2563EB]/20 bg-[#2563EB]/[0.06] text-[10.5px] font-mono-tabular text-[#2563EB] dark:text-[#38BDF8] hover:bg-[#2563EB]/15 cursor-pointer"
+              >
+                {stepBtn.label}
+              </button>
+            ))}
             {[
               { label: 'Default', val: '' },
-              { label: '100k', val: '100000' },
-              { label: '500k', val: '500000' },
               { label: '2M', val: '2000000' },
               { label: '10M', val: '10000000' },
             ].map((preset) => (
@@ -620,11 +709,28 @@ const UserBaseRow: React.FC<UserBaseRowProps> = ({ entry, onSave }) => {
             onChange={(e) => setUsedInput(e.target.value)}
             className="w-full px-3 py-1.5 rounded-lg border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#FAF9F5] dark:bg-[#17191F] text-xs font-mono-tabular text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
           />
+          <div className="flex flex-wrap items-center gap-1 mt-1.5">
+            {[
+              { label: '-50k', delta: -50_000 },
+              { label: '-10k', delta: -10_000 },
+              { label: '+10k', delta: 10_000 },
+              { label: '+50k', delta: 50_000 },
+            ].map((stepBtn) => (
+              <button
+                key={stepBtn.label}
+                type="button"
+                onClick={() => adjustTokensUsed(stepBtn.delta)}
+                className="px-2 py-0.5 rounded border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 text-[10.5px] font-mono-tabular text-[#6E6A63] dark:text-[#9CA3AF] hover:text-[#1A1917] dark:hover:text-[#F4F3EF] hover:bg-[#1A1917]/5 dark:hover:bg-[#FFFFFF]/8 cursor-pointer"
+              >
+                {stepBtn.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         <div className="sm:col-span-2">
           <label className="block text-[11px] font-medium text-[#6E6A63] dark:text-[#8B8F9A] mb-1">
-            Reset user password (optional)
+            Set new password (no current password needed)
           </label>
           <div className="relative flex items-center">
             <input
@@ -634,7 +740,7 @@ const UserBaseRow: React.FC<UserBaseRowProps> = ({ entry, onSave }) => {
                 setNewPasswordInput(e.target.value);
                 if (rowError) setRowError(null);
               }}
-              placeholder="Leave blank to keep current password (min 4 chars)"
+              placeholder="Enter new password for this user (min 4 chars)"
               className="w-full pl-3 pr-9 py-1.5 rounded-lg border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#FAF9F5] dark:bg-[#17191F] text-xs text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
             />
             <button
@@ -653,10 +759,10 @@ const UserBaseRow: React.FC<UserBaseRowProps> = ({ entry, onSave }) => {
         <div className="text-xs">
           {rowError ? (
             <span className="text-[#DC2626] dark:text-[#FCA5A5]">{rowError}</span>
-          ) : savedNotice ? (
+          ) : savedText ? (
             <span className="inline-flex items-center gap-1 text-[#15803D] dark:text-[#4ADE80]">
               <Check className="w-3.5 h-3.5" />
-              Saved & synced
+              {savedText}
             </span>
           ) : (
             <span className="text-[11px] text-[#8E887E] dark:text-[#6B707B]">
@@ -758,10 +864,10 @@ const UserBasePanel: React.FC<UserBasePanelProps> = ({ currentAccount, onAdminSe
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="text-base font-semibold text-[#1A1917] dark:text-[#F4F3EF]">
-            User Base
+            Private · User Base
           </h3>
           <p className="text-xs text-[#6E6A63] dark:text-[#8B8F9A] mt-0.5">
-            Manage user roles (Admin, Support, Co-Founder), subscriptions, and token allowances
+            Manage accounts, assign Mod or Staff roles, set subscriptions, raise or lower tokens, and reset passwords
           </p>
         </div>
 
@@ -831,6 +937,7 @@ interface SettingsModalProps {
   conversations: Conversation[];
   onUpdatePreferences: (updater: (prev: UserPreferences) => UserPreferences) => void;
   onUpdateAccountName: (name: string) => void;
+  onUpdateAccountAvatar: (avatarUrl: string) => void;
   onSelectPlan: (plan: SubscriptionPlanId, billingCycle: 'monthly' | 'annual') => void;
   onAdminSelfUpdated?: (payload: { account: UserAccount; usage: UsageStats }) => void;
   onResetUsage: () => void;
@@ -845,21 +952,22 @@ const SETTINGS_NAV: Array<{
   label: string;
   icon: React.ComponentType<{ className?: string }>;
   group: number;
+  sectionLabel?: string;
   keywords: string;
   ownerOnly?: boolean;
 }> = [
-  { id: 'account', label: 'Account', icon: User, group: 0, keywords: 'profile name photo organization two-step security sessions' },
+  { id: 'account', label: 'Account', icon: User, group: 0, keywords: 'profile name photo avatar organization two-step security sessions' },
   { id: 'billing', label: 'Billing', icon: CreditCard, group: 0, keywords: 'subscription plan upgrade pro max tokens usage quota' },
-  { id: 'user-base', label: 'User base', icon: Users, group: 0, keywords: 'users accounts roles admin support co founder tokens subscription', ownerOnly: true },
-  { id: 'appearance', label: 'Appearance', icon: Palette, group: 1, keywords: 'theme light dark language style' },
-  { id: 'your-easyai', label: 'Your EasyAI', icon: Sparkles, group: 1, keywords: 'custom instructions prompt model preset default' },
-  { id: 'capabilities', label: 'Capabilities', icon: Briefcase, group: 1, keywords: 'artifacts web search thinking sandbox' },
-  { id: 'notifications', label: 'Notifications', icon: Bell, group: 1, keywords: 'alerts sound usage 80%' },
-  { id: 'privacy', label: 'Privacy', icon: Shield, group: 1, keywords: 'local storage history export clear data' },
-  { id: 'wellbeing', label: 'Wellbeing', icon: Heart, group: 1, keywords: 'break reminder calm pacing' },
-  { id: 'plugins', label: 'Plugins', icon: Plug, group: 2, keywords: 'web search extended reasoning code sandbox' },
-  { id: 'code', label: 'Code', icon: Code2, group: 2, keywords: 'language typescript line numbers tab size' },
-  { id: 'desktop', label: 'Desktop app', icon: Laptop, group: 3, keywords: 'install web app desktop download' },
+  { id: 'user-base', label: 'User base', icon: Users, group: 1, sectionLabel: 'Private', keywords: 'private admin users accounts roles mod staff support co founder tokens password subscription', ownerOnly: true },
+  { id: 'appearance', label: 'Appearance', icon: Palette, group: 2, keywords: 'theme light dark language style' },
+  { id: 'your-easyai', label: 'Your EasyAI', icon: Sparkles, group: 2, keywords: 'custom instructions prompt model preset default' },
+  { id: 'capabilities', label: 'Capabilities', icon: Briefcase, group: 2, keywords: 'artifacts web search thinking sandbox' },
+  { id: 'notifications', label: 'Notifications', icon: Bell, group: 2, keywords: 'alerts sound usage 80%' },
+  { id: 'privacy', label: 'Privacy', icon: Shield, group: 2, keywords: 'local storage history export clear data' },
+  { id: 'wellbeing', label: 'Wellbeing', icon: Heart, group: 2, keywords: 'break reminder calm pacing' },
+  { id: 'plugins', label: 'Plugins', icon: Plug, group: 3, keywords: 'web search extended reasoning code sandbox' },
+  { id: 'code', label: 'Code', icon: Code2, group: 3, keywords: 'language typescript line numbers tab size' },
+  { id: 'desktop', label: 'Desktop app', icon: Laptop, group: 4, keywords: 'install web app desktop download' },
 ];
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -870,6 +978,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   conversations,
   onUpdatePreferences,
   onUpdateAccountName,
+  onUpdateAccountAvatar,
   onSelectPlan,
   onAdminSelfUpdated,
   onResetUsage,
@@ -902,6 +1011,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [showRecoveryKey, setShowRecoveryKey] = useState(false);
   const [copiedRecoveryKey, setCopiedRecoveryKey] = useState(false);
   const [rotatingRecoveryKey, setRotatingRecoveryKey] = useState(false);
+  const avatarInputRef = useRef<HTMLInputElement>(null);
+  const [avatarBusy, setAvatarBusy] = useState(false);
+  const [avatarError, setAvatarError] = useState<string | null>(null);
 
   useEffect(() => {
     setRecoveryKey(account ? loadRecoveryKeyForEmail(account.email) : null);
@@ -1065,6 +1177,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {showDivider && (
                       <div className="hidden md:block my-2 border-t border-[#1A1917]/8 dark:border-[#FFFFFF]/8" />
                     )}
+                    {item.sectionLabel && (
+                      <div className="hidden md:flex items-center gap-1.5 px-3 pt-1 pb-0.5 text-[10.5px] font-semibold uppercase tracking-wider text-[#8E887E] dark:text-[#6B707B]">
+                        <Lock className="w-3 h-3" />
+                        <span>{item.sectionLabel}</span>
+                      </div>
+                    )}
                     <button
                       type="button"
                       onClick={() => setActiveTab(item.id)}
@@ -1093,17 +1211,100 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </h3>
 
                   <div className="divide-y divide-[#1A1917]/8 dark:divide-[#FFFFFF]/8">
-                    <div className="flex items-center justify-between py-3.5 gap-4">
+                    <div className="flex flex-wrap items-center justify-between py-3.5 gap-4">
                       <div>
                         <p className="text-sm font-medium text-[#1A1917] dark:text-[#F4F3EF]">
                           Profile photo
                         </p>
                         <p className="text-xs text-[#6E6A63] dark:text-[#8B8F9A] mt-0.5">
-                          Generated from your account display name
+                          {account
+                            ? 'Upload a PNG, JPG, WebP, or GIF image for your EasyAI account'
+                            : 'Log in or sign up to add a custom profile photo'}
                         </p>
+                        {avatarError && (
+                          <p className="text-xs text-[#DC2626] dark:text-[#FCA5A5] mt-1">
+                            {avatarError}
+                          </p>
+                        )}
                       </div>
-                      <div className="w-10 h-10 rounded-full bg-gradient-to-br from-[#10B981] to-[#059669] text-white flex items-center justify-center text-sm font-semibold shrink-0">
-                        {displayInitial}
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        <input
+                          ref={avatarInputRef}
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp,image/gif"
+                          className="hidden"
+                          onChange={async (e) => {
+                            const file = e.target.files?.[0];
+                            e.target.value = '';
+                            if (!file || !account) return;
+                            setAvatarError(null);
+                            setAvatarBusy(true);
+                            try {
+                              const dataUrl = await resizeAvatarImage(file);
+                              onUpdateAccountAvatar(dataUrl);
+                            } catch (err) {
+                              setAvatarError(
+                                err instanceof Error ? err.message : 'Could not update profile photo.'
+                              );
+                            } finally {
+                              setAvatarBusy(false);
+                            }
+                          }}
+                        />
+                        {account?.avatarUrl ? (
+                          <img
+                            src={account.avatarUrl}
+                            alt={displayName}
+                            className="w-11 h-11 rounded-full object-cover border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 shrink-0"
+                          />
+                        ) : (
+                          <div className="w-11 h-11 rounded-full bg-gradient-to-br from-[#10B981] to-[#059669] text-white flex items-center justify-center text-sm font-semibold shrink-0">
+                            {displayInitial}
+                          </div>
+                        )}
+                        {account ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={avatarBusy}
+                              onClick={() => avatarInputRef.current?.click()}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-[#1A1917]/15 dark:border-[#FFFFFF]/15 bg-white dark:bg-[#23252C] text-[#1A1917] dark:text-[#F4F3EF] hover:bg-[#1A1917]/5 dark:hover:bg-[#FFFFFF]/8 cursor-pointer disabled:opacity-60"
+                            >
+                              <Camera className="w-3.5 h-3.5" />
+                              <span>
+                                {avatarBusy
+                                  ? 'Uploading…'
+                                  : account.avatarUrl
+                                    ? 'Change'
+                                    : 'Upload photo'}
+                              </span>
+                            </button>
+                            {account.avatarUrl && (
+                              <button
+                                type="button"
+                                disabled={avatarBusy}
+                                onClick={() => {
+                                  setAvatarError(null);
+                                  onUpdateAccountAvatar('');
+                                }}
+                                className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-[#DC2626] dark:text-[#FCA5A5] hover:bg-[#DC2626]/10 cursor-pointer disabled:opacity-60"
+                              >
+                                Remove
+                              </button>
+                            )}
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onClose();
+                              onOpenAuth('login');
+                            }}
+                            className="px-3 py-1.5 rounded-lg text-xs font-medium border border-[#1A1917]/15 dark:border-[#FFFFFF]/15 bg-white dark:bg-[#23252C] text-[#1A1917] dark:text-[#F4F3EF] hover:bg-[#1A1917]/5 dark:hover:bg-[#FFFFFF]/8 cursor-pointer"
+                          >
+                            Log in
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -2528,9 +2729,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                         onClick={() => handleSelectSavedAccount(acc, mode === 'reset' ? 'reset' : 'login')}
                         className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
                       >
-                        <div className="w-7 h-7 rounded-full bg-gradient-to-br from-[#2563EB] to-[#06B6D4] text-white flex items-center justify-center text-xs font-semibold shrink-0">
-                          {(acc.name?.[0] || acc.email[0] || 'U').toUpperCase()}
-                        </div>
+                        {acc.avatarUrl ? (
+                          <img
+                            src={acc.avatarUrl}
+                            alt={acc.name || acc.email}
+                            className="w-7 h-7 rounded-full object-cover shrink-0 border border-[#1A1917]/10 dark:border-[#FFFFFF]/10"
+                          />
+                        ) : (
+                          <div className="w-7 h-7 rounded-full bg-gradient-to-br from-[#2563EB] to-[#06B6D4] text-white flex items-center justify-center text-xs font-semibold shrink-0">
+                            {(acc.name?.[0] || acc.email[0] || 'U').toUpperCase()}
+                          </div>
+                        )}
                         <div className="min-w-0">
                           <p className="text-xs font-medium text-[#1A1917] dark:text-[#F4F3EF] truncate">
                             {acc.name || acc.email}

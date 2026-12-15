@@ -264,6 +264,7 @@ export default function App() {
           prev.plan === synced.account.plan &&
           prev.billingCycle === synced.account.billingCycle &&
           prev.role === synced.account.role &&
+          (prev.avatarUrl || '') === (synced.account.avatarUrl || '') &&
           (prev.customTokenLimit ?? null) === (synced.account.customTokenLimit ?? null)
         ) {
           return prev;
@@ -1375,6 +1376,13 @@ export default function App() {
             const nextAcc = updateAccountProfileLocal(account, { name });
             setAccount(nextAcc);
             scheduleProfileSync({ name });
+          }}
+          onUpdateAccountAvatar={(avatarUrl) => {
+            if (!account) return;
+            lastProfileEditRef.current = Date.now();
+            const nextAcc = updateAccountProfileLocal(account, { avatarUrl });
+            setAccount(nextAcc);
+            void pushAccountSync({ avatarUrl });
           }}
           onSelectPlan={handleSelectPlan}
           onAdminSelfUpdated={({ account: updatedAcc, usage: updatedUsage }) => {

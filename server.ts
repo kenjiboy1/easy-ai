@@ -290,7 +290,7 @@ interface SyncedUsage {
   periodStart: number;
 }
 
-type SyncUserRole = 'user' | 'support' | 'admin' | 'co_founder';
+type SyncUserRole = 'user' | 'mod' | 'staff' | 'support' | 'admin' | 'co_founder';
 
 interface StoredSyncAccount {
   id: string;
@@ -300,6 +300,7 @@ interface StoredSyncAccount {
   plan: 'free' | 'pro' | 'max';
   billingCycle: 'monthly' | 'annual';
   customTokenLimit?: number | null;
+  avatarUrl?: string;
   createdAt: number;
   updatedAt: number;
   callMeName?: string;
@@ -314,8 +315,21 @@ interface StoredSyncAccount {
 const ACCOUNTS_STORE_DIR = path.resolve(__dirname, '.data');
 const ACCOUNTS_STORE_PATH = path.join(ACCOUNTS_STORE_DIR, 'accounts.json');
 const OWNER_EMAIL = 'admin@easyai.app';
-const ALLOWED_ROLES: SyncUserRole[] = ['user', 'support', 'admin', 'co_founder'];
+const ALLOWED_ROLES: SyncUserRole[] = ['user', 'mod', 'staff', 'support', 'admin', 'co_founder'];
 const ALLOWED_PLANS: Array<'free' | 'pro' | 'max'> = ['free', 'pro', 'max'];
+const SAFE_AVATAR_DATA_URL_RE = /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+const MAX_AVATAR_DATA_URL_LENGTH = 200_000;
+
+function sanitizeAvatarUrl(raw: unknown): string | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null || raw === '') return '';
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.length > MAX_AVATAR_DATA_URL_LENGTH) return null;
+  if (!SAFE_AVATAR_DATA_URL_RE.test(trimmed)) return null;
+  return trimmed;
+}
 
 function emptyUsage(): SyncedUsage {
   return {
@@ -468,10 +482,15 @@ function stripPassword(acc: StoredSyncAccount) {
     lastResetEmailAt: _omitLastEmail,
     usage,
     callMeName,
+    avatarUrl,
     ...account
   } = acc;
+  const safeAvatar = sanitizeAvatarUrl(avatarUrl);
   return {
-    account,
+    account: {
+      ...account,
+      avatarUrl: typeof safeAvatar === 'string' && safeAvatar ? safeAvatar : undefined,
+    },
     usage: usage || emptyUsage(),
     callMeName: callMeName || '',
   };
@@ -1392,12 +1411,22 @@ async function startServer() {
     const body = (req.body || {}) as {
       name?: string;
       callMeName?: string;
+      avatarUrl?: string;
       plan?: 'free' | 'pro' | 'max';
       billingCycle?: 'monthly' | 'annual';
       usage?: Partial<SyncedUsage>;
       usageDelta?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
       resetUsage?: boolean;
     };
+
+    const parsedAvatar = sanitizeAvatarUrl(body.avatarUrl);
+    if (parsedAvatar === null) {
+      res.status(400).json({
+        synced: true,
+        error: 'Profile photo must be a valid PNG, JPG, WebP, or GIF image under 150 KB.',
+      });
+      return;
+    }
 
     let nextPlan = current.plan;
     if (body.plan && ALLOWED_PLANS.includes(body.plan)) {
@@ -1416,6 +1445,7 @@ async function startServer() {
       ...current,
       name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : current.name,
       callMeName: typeof body.callMeName === 'string' ? body.callMeName.trim() : current.callMeName || '',
+      avatarUrl: parsedAvatar !== undefined ? parsedAvatar : current.avatarUrl || '',
       plan: nextPlan,
       billingCycle: body.billingCycle === 'annual' ? 'annual' : body.billingCycle === 'monthly' ? 'monthly' : current.billingCycle,
       usage: nextUsage,

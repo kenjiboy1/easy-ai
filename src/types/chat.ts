@@ -16,7 +16,7 @@ export interface UsageStats {
   periodStart: number;
 }
 
-export type UserRole = 'user' | 'support' | 'admin' | 'co_founder';
+export type UserRole = 'user' | 'mod' | 'staff' | 'support' | 'admin' | 'co_founder';
 
 export interface UserAccount {
   id: string;
@@ -26,6 +26,7 @@ export interface UserAccount {
   plan: SubscriptionPlanId;
   billingCycle: 'monthly' | 'annual';
   customTokenLimit?: number | null;
+  avatarUrl?: string;
   createdAt: number;
 }
 

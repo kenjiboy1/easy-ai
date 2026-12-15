@@ -8,6 +8,7 @@ import {
   Globe,
   HelpCircle,
   Layers,
+  Lock,
   LogIn,
   LogOut,
   MonitorSmartphone,
@@ -531,6 +532,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </span>
             </button>
 
+            {isOwnerAccount(account) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAccountMenuOpen(false);
+                  onOpenSettings('user-base');
+                }}
+                className="w-full flex items-center justify-between px-3.5 py-2 text-[#1A1917] dark:text-[#F4F3EF] hover:bg-[#1A1917]/5 dark:hover:bg-[#FFFFFF]/8 transition-colors cursor-pointer"
+              >
+                <span className="flex items-center gap-2.5">
+                  <Lock className="w-4 h-4 text-[#2563EB] dark:text-[#38BDF8]" />
+                  <span>Private · User base</span>
+                </span>
+              </button>
+            )}
+
             <div className="relative">
               <button
                 type="button"
@@ -646,9 +663,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
             onClick={() => setAccountMenuOpen((o) => !o)}
             className="flex-1 min-w-0 flex items-center gap-2.5 px-2 py-1.5 rounded-lg text-left hover:bg-[#EAE6DC] dark:hover:bg-[#202227] transition-colors cursor-pointer"
           >
-            <div className="w-7 h-7 rounded-full bg-gradient-to-br from-[#2563EB] to-[#06B6D4] text-white flex items-center justify-center text-xs font-semibold shrink-0">
-              {displayInitial}
-            </div>
+            {account?.avatarUrl ? (
+              <img
+                src={account.avatarUrl}
+                alt={displayName}
+                className="w-7 h-7 rounded-full object-cover shrink-0 border border-[#1A1917]/10 dark:border-[#FFFFFF]/10"
+              />
+            ) : (
+              <div className="w-7 h-7 rounded-full bg-gradient-to-br from-[#2563EB] to-[#06B6D4] text-white flex items-center justify-center text-xs font-semibold shrink-0">
+                {displayInitial}
+              </div>
+            )}
             <div className="min-w-0 flex-1">
               <p className="text-xs font-medium text-[#1A1917] dark:text-[#F4F3EF] truncate">
                 {displayName}

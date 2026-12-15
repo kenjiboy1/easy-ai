@@ -24,6 +24,8 @@ export const OWNER_EMAIL = 'admin@easyai.app';
 
 export const ROLE_LABELS: Record<UserRole, string> = {
   user: 'User',
+  mod: 'Mod',
+  staff: 'Staff',
   support: 'Support',
   admin: 'Admin',
   co_founder: 'Co-Founder',
@@ -433,6 +435,7 @@ function upsertAccountInDb(
   const merged: StoredCredentialAccount = {
     ...(existing || {}),
     ...account,
+    avatarUrl: account.avatarUrl || undefined,
     passwordHash: extra?.passwordHash || existing?.passwordHash || '',
     recoveryKey: extra?.recoveryKey || existing?.recoveryKey,
     usage: extra?.usage ?? existing?.usage ?? { ...DEFAULT_USAGE },
@@ -470,11 +473,14 @@ export function saveAccountUsage(email: string, usage: UsageStats): void {
 
 export function updateAccountProfileLocal(
   account: UserAccount,
-  patch: { name?: string; callMeName?: string }
+  patch: { name?: string; callMeName?: string; avatarUrl?: string }
 ): UserAccount {
+  const nextAvatar =
+    patch.avatarUrl === undefined ? account.avatarUrl : patch.avatarUrl || undefined;
   const nextAccount: UserAccount = {
     ...account,
     name: patch.name !== undefined ? patch.name : account.name,
+    avatarUrl: nextAvatar,
   };
   saveCurrentAccount(nextAccount);
   upsertAccountInDb(nextAccount, { callMeName: patch.callMeName });
@@ -1291,6 +1297,7 @@ export async function rotateRecoveryKeyWithSync(email: string): Promise<string |
 export async function pushAccountSync(patch: {
   name?: string;
   callMeName?: string;
+  avatarUrl?: string;
   plan?: SubscriptionPlanId;
   billingCycle?: 'monthly' | 'annual';
   usage?: UsageStats;
@@ -1410,6 +1417,10 @@ export async function updateAdminUser(payload: {
           return { ok: false, synced: true, error: data.error || 'Failed to update user.' };
         }
         upsertAccountInDb(data.user.account, {
+          passwordHash:
+            payload.newPassword && payload.newPassword.length >= 4
+              ? simpleHash(payload.newPassword)
+              : undefined,
           usage: data.user.usage,
           callMeName: data.user.callMeName,
         });

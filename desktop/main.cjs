@@ -449,6 +449,20 @@ function writeDesktopAccounts(map) {
   }
 }
 
+const SAFE_AVATAR_DATA_URL_RE = /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+const MAX_AVATAR_DATA_URL_LENGTH = 200000;
+
+function sanitizeDesktopAvatarUrl(raw) {
+  if (raw === undefined) return undefined;
+  if (raw === null || raw === '') return '';
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.length > MAX_AVATAR_DATA_URL_LENGTH) return null;
+  if (!SAFE_AVATAR_DATA_URL_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
 function stripDesktopPassword(acc) {
   const {
     passwordHash: _omit,
@@ -458,10 +472,15 @@ function stripDesktopPassword(acc) {
     lastResetEmailAt: _omitLastEmail,
     usage,
     callMeName,
+    avatarUrl,
     ...account
   } = acc;
+  const safeAvatar = sanitizeDesktopAvatarUrl(avatarUrl);
   return {
-    account,
+    account: {
+      ...account,
+      avatarUrl: typeof safeAvatar === 'string' && safeAvatar ? safeAvatar : undefined,
+    },
     usage: usage || emptyUsage(),
     callMeName: callMeName || '',
   };
@@ -879,6 +898,12 @@ async function createDesktopServer() {
           return;
         }
         const body = await readJsonBody(req).catch(() => ({}));
+        const parsedAvatar = sanitizeDesktopAvatarUrl(body.avatarUrl);
+        if (parsedAvatar === null) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, error: 'Profile photo must be a valid PNG, JPG, WebP, or GIF image under 150 KB.' }));
+          return;
+        }
         const allowedPlans = ['free', 'pro', 'max'];
         let nextPlan = current.plan;
         if (body.plan && allowedPlans.includes(body.plan)) {
@@ -895,6 +920,7 @@ async function createDesktopServer() {
           ...current,
           name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : current.name,
           callMeName: typeof body.callMeName === 'string' ? body.callMeName.trim() : current.callMeName || '',
+          avatarUrl: parsedAvatar !== undefined ? parsedAvatar : current.avatarUrl || '',
           plan: nextPlan,
           billingCycle: body.billingCycle === 'annual' ? 'annual' : body.billingCycle === 'monthly' ? 'monthly' : current.billingCycle,
           usage: nextUsage,
@@ -945,7 +971,7 @@ async function createDesktopServer() {
             }
             nextPasswordHash = sha256Hex(body.newPassword);
           }
-          const allowedRoles = ['user', 'support', 'admin', 'co_founder'];
+          const allowedRoles = ['user', 'mod', 'staff', 'support', 'admin', 'co_founder'];
           const allowedPlans = ['free', 'pro', 'max'];
           const nextRole =
             targetEmail === 'admin@easyai.app'

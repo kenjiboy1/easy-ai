@@ -296,7 +296,7 @@ interface SyncedUsage {
   periodStart: number;
 }
 
-type SyncUserRole = 'user' | 'support' | 'admin' | 'co_founder';
+type SyncUserRole = 'user' | 'mod' | 'staff' | 'support' | 'admin' | 'co_founder';
 
 interface StoredSyncAccount {
   id: string;
@@ -306,6 +306,7 @@ interface StoredSyncAccount {
   plan: 'free' | 'pro' | 'max';
   billingCycle: 'monthly' | 'annual';
   customTokenLimit?: number | null;
+  avatarUrl?: string;
   createdAt: number;
   updatedAt: number;
   callMeName?: string;
@@ -318,8 +319,21 @@ interface StoredSyncAccount {
 }
 
 const OWNER_EMAIL = 'admin@easyai.app';
-const ALLOWED_ROLES: SyncUserRole[] = ['user', 'support', 'admin', 'co_founder'];
+const ALLOWED_ROLES: SyncUserRole[] = ['user', 'mod', 'staff', 'support', 'admin', 'co_founder'];
 const ALLOWED_PLANS: Array<'free' | 'pro' | 'max'> = ['free', 'pro', 'max'];
+const SAFE_AVATAR_DATA_URL_RE = /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+const MAX_AVATAR_DATA_URL_LENGTH = 200_000;
+
+function sanitizeAvatarUrl(raw: unknown): string | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null || raw === '') return '';
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.length > MAX_AVATAR_DATA_URL_LENGTH) return null;
+  if (!SAFE_AVATAR_DATA_URL_RE.test(trimmed)) return null;
+  return trimmed;
+}
 const LOCAL_RESET_PWD_SENTINEL = '__easyai_local_reset__';
 const usedLocalResetNonces = new Set<string>();
 const recentLocalResetEmails = new Map<string, number>();
@@ -471,10 +485,15 @@ function stripPassword(acc: StoredSyncAccount) {
     lastResetEmailAt: _omitLastEmail,
     usage,
     callMeName,
+    avatarUrl,
     ...account
   } = acc;
+  const safeAvatar = sanitizeAvatarUrl(avatarUrl);
   return {
-    account,
+    account: {
+      ...account,
+      avatarUrl: typeof safeAvatar === 'string' && safeAvatar ? safeAvatar : undefined,
+    },
     usage: usage || emptyUsage(),
     callMeName: callMeName || '',
   };
@@ -1778,12 +1797,24 @@ export default {
         const body = (await request.json().catch(() => ({}))) as {
           name?: string;
           callMeName?: string;
+          avatarUrl?: string;
           plan?: 'free' | 'pro' | 'max';
           billingCycle?: 'monthly' | 'annual';
           usage?: Partial<SyncedUsage>;
           usageDelta?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
           resetUsage?: boolean;
         };
+        const parsedAvatar = sanitizeAvatarUrl(body.avatarUrl);
+        if (parsedAvatar === null) {
+          return Response.json(
+            {
+              synced: true,
+              error: 'Profile photo must be a valid PNG, JPG, WebP, or GIF image under 150 KB.',
+            },
+            { status: 400 }
+          );
+        }
+
         const current =
           authedEmail === OWNER_EMAIL
             ? await ensureAdminInKv(kv)
@@ -1810,6 +1841,7 @@ export default {
           name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : current.name,
           callMeName:
             typeof body.callMeName === 'string' ? body.callMeName.trim() : current.callMeName || '',
+          avatarUrl: parsedAvatar !== undefined ? parsedAvatar : current.avatarUrl || '',
           plan: nextPlan,
           billingCycle:
             body.billingCycle === 'annual'

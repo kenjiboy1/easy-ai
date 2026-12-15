@@ -149,19 +149,46 @@ function mapPresetToConfig(preset: ModelPresetId, extendedThinking: boolean): {
   };
 }
 
-function toGeminiContents(messages: IncomingMessage[]) {
+const SUPPORTED_INLINE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/heic',
+  'image/heif',
+  'application/pdf',
+]);
+
+function normalizeInlineMime(mimeType: string): string {
+  const clean = String(mimeType || '').split(';')[0].trim().toLowerCase();
+  return clean === 'image/jpg' ? 'image/jpeg' : clean;
+}
+
+function toGeminiContents(messages: IncomingMessage[], stripInlineMedia = false) {
   return messages.map((msg) => {
     const parts: Array<Record<string, unknown>> = [];
 
     if (msg.attachments && msg.attachments.length > 0) {
       for (const att of msg.attachments) {
         if (att.kind === 'image' || att.kind === 'pdf') {
-          parts.push({
-            inlineData: {
-              mimeType: att.mimeType,
-              data: att.data,
-            },
-          });
+          const normMime = normalizeInlineMime(att.mimeType);
+          const cleanData = typeof att.data === 'string' ? att.data.trim() : '';
+          if (
+            !stripInlineMedia &&
+            cleanData.length > 0 &&
+            SUPPORTED_INLINE_MIMES.has(normMime)
+          ) {
+            parts.push({
+              inlineData: {
+                mimeType: normMime,
+                data: cleanData,
+              },
+            });
+          } else {
+            parts.push({
+              text: `[Attached file: ${att.name} (${normMime || att.kind})]`,
+            });
+          }
         } else if (att.kind === 'zip') {
           parts.push({
             text: `[Attached ZIP archive: ${att.name}]\n${att.data}`,
@@ -188,6 +215,16 @@ function toGeminiContents(messages: IncomingMessage[]) {
 }
 
 const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+
+function isInvalidImageError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('unable to process input image') ||
+    lower.includes('invalid image') ||
+    lower.includes('unsupported mime type')
+  );
+}
 
 function isQuotaOrRateLimitError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
@@ -540,37 +577,96 @@ function parseFromAddress(rawFrom: string): { name: string; email: string } {
   return { name: 'EasyAI', email: rawFrom.trim() };
 }
 
-async function sendPasswordResetEmail(
+const SIGNUP_CODE_TTL_MS = 10 * 60 * 1000;
+const SIGNUP_RESEND_COOLDOWN_MS = 30 * 1000;
+const MAX_SIGNUP_VERIFY_ATTEMPTS = 5;
+
+const signupChallenges = new Map<string, { attempts: number; used: boolean; exp: number }>();
+const recentSignupCodeEmails = new Map<string, number>();
+
+function generateSixDigitCode(): string {
+  return String(crypto.randomInt(100000, 1000000));
+}
+
+function signSignupVerifyToken(payload: {
+  name: string;
+  email: string;
+  passwordHash: string;
+  code: string;
+  nonce: string;
+  exp: number;
+}): string {
+  const codeHash = sha256Hex(`${payload.nonce}:${payload.code}`);
+  const payloadB64 = Buffer.from(
+    JSON.stringify({
+      purpose: 'signup_verify',
+      name: payload.name,
+      email: payload.email,
+      passwordHash: payload.passwordHash,
+      codeHash,
+      nonce: payload.nonce,
+      exp: payload.exp,
+    })
+  ).toString('base64url');
+  const sigB64 = crypto.createHmac('sha256', getAuthSecret()).update(payloadB64).digest('base64url');
+  return `${payloadB64}.${sigB64}`;
+}
+
+function verifySignupVerifyToken(token: string): {
+  name: string;
+  email: string;
+  passwordHash: string;
+  codeHash: string;
+  nonce: string;
+  exp: number;
+} | null {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  const expected = crypto.createHmac('sha256', getAuthSecret()).update(payloadB64).digest('base64url');
+  if (!safeEqualStr(sigB64, expected)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      purpose?: string;
+      name?: string;
+      email?: string;
+      passwordHash?: string;
+      codeHash?: string;
+      nonce?: string;
+      exp?: number;
+    };
+    if (
+      parsed.purpose !== 'signup_verify' ||
+      typeof parsed.name !== 'string' ||
+      typeof parsed.email !== 'string' ||
+      typeof parsed.passwordHash !== 'string' ||
+      typeof parsed.codeHash !== 'string' ||
+      typeof parsed.nonce !== 'string' ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp <= Date.now()
+    ) {
+      return null;
+    }
+    return {
+      name: parsed.name,
+      email: parsed.email,
+      passwordHash: parsed.passwordHash,
+      codeHash: parsed.codeHash,
+      nonce: parsed.nonce,
+      exp: parsed.exp,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function deliverEmail(
   toEmail: string,
   userName: string,
-  resetUrl: string
+  subject: string,
+  text: string,
+  html: string
 ): Promise<void> {
-  const safeName = escapeHtml(userName || 'there');
-  const subject = 'Reset your EasyAI password';
-  const text = `Hi ${userName || 'there'},\n\nWe received a request to reset your EasyAI password.\nOpen the link below within 30 minutes to choose a new password:\n\n${resetUrl}\n\nIf you didn't request this, you can safely ignore this email.`;
-  const html = `
-    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; color: #1A1917; background: #FAF9F5; border-radius: 12px;">
-      <h2 style="margin: 0 0 12px; font-size: 20px;">Reset your EasyAI password</h2>
-      <p style="margin: 0 0 16px; font-size: 14px; line-height: 1.5; color: #4A4741;">
-        Hi ${safeName}, we received a request to reset the password for your EasyAI account. Click the button below within 30 minutes to set a new password.
-      </p>
-      <p style="margin: 0 0 20px;">
-        <a href="${escapeHtml(resetUrl)}" style="display: inline-block; padding: 11px 20px; border-radius: 10px; background: #2563EB; color: #FFFFFF; text-decoration: none; font-size: 14px; font-weight: 600;">
-          Reset Password
-        </a>
-      </p>
-      <p style="margin: 0 0 8px; font-size: 12px; color: #6E6A63;">
-        Or copy and paste this link into your browser:
-      </p>
-      <p style="margin: 0 0 16px; font-size: 12px; word-break: break-all; color: #2563EB;">
-        ${escapeHtml(resetUrl)}
-      </p>
-      <p style="margin: 0; font-size: 12px; color: #8E887E;">
-        If you did not request a password reset, you can safely ignore this email.
-      </p>
-    </div>
-  `.trim();
-
   const resendKey = (process.env.RESEND_API_KEY || '').trim();
   if (resendKey) {
     const from = (process.env.EMAIL_FROM || '').trim() || 'EasyAI <onboarding@resend.dev>';
@@ -663,12 +759,260 @@ async function sendPasswordResetEmail(
   throw new Error('No email delivery provider is configured.');
 }
 
+async function sendPasswordResetEmail(
+  toEmail: string,
+  userName: string,
+  resetUrl: string
+): Promise<void> {
+  const safeName = escapeHtml(userName || 'there');
+  const subject = 'Reset your EasyAI password';
+  const text = `Hi ${userName || 'there'},\n\nWe received a request to reset your EasyAI password.\nOpen the link below within 30 minutes to choose a new password:\n\n${resetUrl}\n\nIf you didn't request this, you can safely ignore this email.`;
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; color: #1A1917; background: #FAF9F5; border-radius: 12px;">
+      <h2 style="margin: 0 0 12px; font-size: 20px;">Reset your EasyAI password</h2>
+      <p style="margin: 0 0 16px; font-size: 14px; line-height: 1.5; color: #4A4741;">
+        Hi ${safeName}, we received a request to reset the password for your EasyAI account. Click the button below within 30 minutes to set a new password.
+      </p>
+      <p style="margin: 0 0 20px;">
+        <a href="${escapeHtml(resetUrl)}" style="display: inline-block; padding: 11px 20px; border-radius: 10px; background: #2563EB; color: #FFFFFF; text-decoration: none; font-size: 14px; font-weight: 600;">
+          Reset Password
+        </a>
+      </p>
+      <p style="margin: 0 0 8px; font-size: 12px; color: #6E6A63;">
+        Or copy and paste this link into your browser:
+      </p>
+      <p style="margin: 0 0 16px; font-size: 12px; word-break: break-all; color: #2563EB;">
+        ${escapeHtml(resetUrl)}
+      </p>
+      <p style="margin: 0; font-size: 12px; color: #8E887E;">
+        If you did not request a password reset, you can safely ignore this email.
+      </p>
+    </div>
+  `.trim();
+
+  await deliverEmail(toEmail, userName, subject, text, html);
+}
+
+async function sendSignupVerificationEmail(
+  toEmail: string,
+  userName: string,
+  code: string
+): Promise<void> {
+  const safeName = escapeHtml(userName || 'there');
+  const safeCode = escapeHtml(code);
+  const subject = 'Your EasyAI verification code';
+  const text = `Hi ${userName || 'there'},\n\nEnter this 6-digit verification code in EasyAI within 10 minutes to verify your email and finish creating your account:\n\n${code}\n\nIf you did not sign up for EasyAI, you can safely ignore this email.`;
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; color: #1A1917; background: #FAF9F5; border-radius: 12px;">
+      <h2 style="margin: 0 0 12px; font-size: 20px;">Verify your EasyAI email</h2>
+      <p style="margin: 0 0 16px; font-size: 14px; line-height: 1.5; color: #4A4741;">
+        Hi ${safeName}, enter the 6-digit verification code below within 10 minutes to finish creating your EasyAI account.
+      </p>
+      <div style="margin: 0 0 20px; padding: 16px 20px; border-radius: 12px; background: #FFFFFF; border: 1px solid #E5E2DA; text-align: center;">
+        <span style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 28px; font-weight: 700; letter-spacing: 6px; color: #1A1917;">
+          ${safeCode}
+        </span>
+      </div>
+      <p style="margin: 0; font-size: 12px; color: #8E887E;">
+        If you did not request an EasyAI account, you can safely ignore this email.
+      </p>
+    </div>
+  `.trim();
+
+  await deliverEmail(toEmail, userName, subject, text, html);
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, sync: true });
+  });
+
+  app.post('/api/auth/register/request-code', async (req, res) => {
+    if (!isEmailDeliveryConfigured()) {
+      res.status(200).json({
+        synced: true,
+        sent: false,
+        emailNotConfigured: true,
+        error:
+          'Email verification is not enabled on this server yet. Add RESEND_API_KEY (or SENDGRID_API_KEY / BREVO_API_KEY / SMTP_USER + SMTP_PASS) in server Secrets so verification codes can be delivered to your inbox.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as { name?: string; email?: string; password?: string };
+    const cleanName = String(body.name || '').trim();
+    const cleanEmail = String(body.email || '').trim().toLowerCase();
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (!cleanName || cleanName.length > 80) {
+      res.status(400).json({ synced: true, sent: false, error: 'Enter your full name.' });
+      return;
+    }
+    if (!cleanEmail || cleanEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      res.status(400).json({ synced: true, sent: false, error: 'Enter a valid email address.' });
+      return;
+    }
+    if (password.length < 4 || password.length > 128) {
+      res.status(400).json({ synced: true, sent: false, error: 'Password must be 4 to 128 characters.' });
+      return;
+    }
+
+    const store = readAccountsStore();
+    if (cleanEmail === 'admin' || cleanEmail === OWNER_EMAIL || store[cleanEmail]) {
+      res.status(409).json({
+        synced: true,
+        sent: false,
+        error: 'An account with this email already exists. Please log in.',
+      });
+      return;
+    }
+
+    const now = Date.now();
+    const lastSent = recentSignupCodeEmails.get(cleanEmail) || 0;
+    if (lastSent && now - lastSent < SIGNUP_RESEND_COOLDOWN_MS) {
+      const waitSec = Math.ceil((SIGNUP_RESEND_COOLDOWN_MS - (now - lastSent)) / 1000);
+      res.status(429).json({
+        synced: true,
+        sent: false,
+        error: `Please wait ${waitSec}s before requesting another verification code.`,
+      });
+      return;
+    }
+
+    const code = generateSixDigitCode();
+    const nonce = crypto.randomBytes(16).toString('hex');
+    const exp = now + SIGNUP_CODE_TTL_MS;
+    const challengeToken = signSignupVerifyToken({
+      name: cleanName,
+      email: cleanEmail,
+      passwordHash: sha256Hex(password),
+      code,
+      nonce,
+      exp,
+    });
+
+    try {
+      await sendSignupVerificationEmail(cleanEmail, cleanName, code);
+    } catch (err) {
+      console.error('Failed to send signup verification email:', err);
+      res.status(502).json({
+        synced: true,
+        sent: false,
+        error: 'Could not send verification email. Check your email provider settings and try again.',
+      });
+      return;
+    }
+
+    if (signupChallenges.size > 500) {
+      for (const [k, v] of signupChallenges.entries()) {
+        if (v.exp <= now || v.used) signupChallenges.delete(k);
+      }
+      if (signupChallenges.size > 500) signupChallenges.clear();
+    }
+    signupChallenges.set(nonce, { attempts: 0, used: false, exp });
+
+    if (recentSignupCodeEmails.size > 500) recentSignupCodeEmails.clear();
+    recentSignupCodeEmails.set(cleanEmail, now);
+
+    res.json({
+      synced: true,
+      sent: true,
+      challengeToken,
+      maskedEmail: maskEmailAddress(cleanEmail),
+    });
+  });
+
+  app.post('/api/auth/register/verify-code', (req, res) => {
+    const body = (req.body || {}) as {
+      challengeToken?: string;
+      code?: string;
+      usage?: Partial<SyncedUsage>;
+      callMeName?: string;
+    };
+    const challengeToken = typeof body.challengeToken === 'string' ? body.challengeToken.trim() : '';
+    const cleanCode = String(body.code || '').replace(/\s+/g, '');
+
+    if (!/^\d{6}$/.test(cleanCode)) {
+      res.status(400).json({ synced: true, error: 'Enter the 6-digit verification code from your email.' });
+      return;
+    }
+
+    const parsed = verifySignupVerifyToken(challengeToken);
+    if (!parsed) {
+      res.status(400).json({
+        synced: true,
+        error: 'This verification code is invalid or has expired. Request a new code to continue.',
+      });
+      return;
+    }
+
+    const tracker = signupChallenges.get(parsed.nonce) || { attempts: 0, used: false, exp: parsed.exp };
+    if (tracker.used) {
+      res.status(400).json({
+        synced: true,
+        error: 'This verification code has already been used. Request a new code if needed.',
+      });
+      return;
+    }
+    if (tracker.attempts >= MAX_SIGNUP_VERIFY_ATTEMPTS) {
+      res.status(429).json({
+        synced: true,
+        error: 'Too many incorrect code attempts. Please request a new verification code.',
+      });
+      return;
+    }
+
+    const candidateHash = sha256Hex(`${parsed.nonce}:${cleanCode}`);
+    if (!safeEqualStr(candidateHash, parsed.codeHash)) {
+      tracker.attempts += 1;
+      if (tracker.attempts >= MAX_SIGNUP_VERIFY_ATTEMPTS) {
+        tracker.used = true;
+      }
+      signupChallenges.set(parsed.nonce, tracker);
+      res.status(400).json({
+        synced: true,
+        error:
+          tracker.attempts >= MAX_SIGNUP_VERIFY_ATTEMPTS
+            ? 'Too many incorrect code attempts. Please request a new verification code.'
+            : 'Incorrect verification code. Please check your email and try again.',
+      });
+      return;
+    }
+
+    tracker.used = true;
+    signupChallenges.set(parsed.nonce, tracker);
+
+    const store = readAccountsStore();
+    if (parsed.email === 'admin' || parsed.email === OWNER_EMAIL || store[parsed.email]) {
+      res.status(409).json({
+        synced: true,
+        error: 'An account with this email already exists. Please log in.',
+      });
+      return;
+    }
+
+    const now = Date.now();
+    const recoveryKey = generateRecoveryKey();
+    const acc: StoredSyncAccount = {
+      id: `usr_${now}`,
+      name: parsed.name,
+      email: parsed.email,
+      role: 'user',
+      plan: 'free',
+      billingCycle: 'monthly',
+      createdAt: now,
+      updatedAt: now,
+      callMeName: String(body.callMeName || '').trim(),
+      passwordHash: parsed.passwordHash,
+      recoveryKey,
+      usage: mergeUsageStats(emptyUsage(), body.usage),
+    };
+    store[parsed.email] = acc;
+    writeAccountsStore(store);
+    res.json({ synced: true, token: signSessionToken(parsed.email), recoveryKey, ...stripPassword(acc) });
   });
 
   app.post('/api/auth/register', (req, res) => {
@@ -1243,16 +1587,20 @@ async function startServer() {
         primaryConfig.tools = [{ googleSearch: {} }];
       }
 
-      const contents = toGeminiContents(body.messages);
+      let contents = toGeminiContents(body.messages);
       const seenUris = new Set<string>();
       const collectedSources: Array<{ uri: string; title: string }> = [];
       let latestUsage: { inputTokens: number; outputTokens: number; totalTokens: number } | null = null;
       let hasEmittedContent = false;
 
-      const runStream = async (targetModel: string, targetConfig: Record<string, unknown>) => {
+      const runStream = async (
+        targetModel: string,
+        targetConfig: Record<string, unknown>,
+        overrideContents = contents
+      ) => {
         const stream = await ai.models.generateContentStream({
           model: targetModel,
-          contents,
+          contents: overrideContents,
           config: targetConfig,
         });
 
@@ -1312,7 +1660,10 @@ async function startServer() {
       try {
         await runStream(model, primaryConfig);
       } catch (primaryErr: unknown) {
-        if (!aborted && !hasEmittedContent && model !== FALLBACK_MODEL && isQuotaOrRateLimitError(primaryErr)) {
+        if (!aborted && !hasEmittedContent && isInvalidImageError(primaryErr)) {
+          contents = toGeminiContents(body.messages, true);
+          await runStream(model, primaryConfig, contents);
+        } else if (!aborted && !hasEmittedContent && model !== FALLBACK_MODEL && isQuotaOrRateLimitError(primaryErr)) {
           const fallbackConfig: Record<string, unknown> = { systemInstruction };
           if (body.webSearch) {
             fallbackConfig.tools = [{ googleSearch: {} }];

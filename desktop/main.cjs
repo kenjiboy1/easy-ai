@@ -152,18 +152,45 @@ function mapPresetToConfig(preset, extendedThinking) {
   };
 }
 
-function toGeminiContents(messages) {
+const SUPPORTED_INLINE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/heic',
+  'image/heif',
+  'application/pdf',
+]);
+
+function normalizeInlineMime(mimeType) {
+  const clean = String(mimeType || '').split(';')[0].trim().toLowerCase();
+  return clean === 'image/jpg' ? 'image/jpeg' : clean;
+}
+
+function toGeminiContents(messages, stripInlineMedia = false) {
   return messages.map((msg) => {
     const parts = [];
     if (Array.isArray(msg.attachments)) {
       for (const att of msg.attachments) {
         if (att.kind === 'image' || att.kind === 'pdf') {
-          parts.push({
-            inlineData: {
-              mimeType: att.mimeType,
-              data: att.data,
-            },
-          });
+          const normMime = normalizeInlineMime(att.mimeType);
+          const cleanData = typeof att.data === 'string' ? att.data.trim() : '';
+          if (
+            !stripInlineMedia &&
+            cleanData.length > 0 &&
+            SUPPORTED_INLINE_MIMES.has(normMime)
+          ) {
+            parts.push({
+              inlineData: {
+                mimeType: normMime,
+                data: cleanData,
+              },
+            });
+          } else {
+            parts.push({
+              text: `[Attached file: ${att.name} (${normMime || att.kind})]`,
+            });
+          }
         } else if (att.kind === 'zip') {
           parts.push({
             text: `[Attached ZIP archive: ${att.name}]\n${att.data}`,
@@ -187,6 +214,16 @@ function toGeminiContents(messages) {
       parts,
     };
   });
+}
+
+function isInvalidImageError(err) {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('unable to process input image') ||
+    lower.includes('invalid image') ||
+    lower.includes('unsupported mime type')
+  );
 }
 
 function isQuotaOrRateLimitError(err) {
@@ -649,6 +686,26 @@ async function createDesktopServer() {
         return;
       }
 
+      if (urlPath === '/api/auth/register/request-code' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({
+          synced: true,
+          sent: false,
+          emailNotConfigured: true,
+          error: 'Link EasyAI Desktop to your web backend (remoteUrl) with email sending enabled to verify signup codes.',
+        }));
+        return;
+      }
+
+      if (urlPath === '/api/auth/register/verify-code' && req.method === 'POST') {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({
+          synced: true,
+          error: 'Link EasyAI Desktop to your web backend (remoteUrl) with email sending enabled to verify signup codes.',
+        }));
+        return;
+      }
+
       if (urlPath === '/api/auth/request-password-reset' && req.method === 'POST') {
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({
@@ -1076,16 +1133,16 @@ async function createDesktopServer() {
           primaryConfig.tools = [{ googleSearch: {} }];
         }
 
-        const contents = toGeminiContents(body.messages);
+        let contents = toGeminiContents(body.messages);
         const seenUris = new Set();
         const collectedSources = [];
         let latestUsage = null;
         let hasEmittedContent = false;
 
-        const runStream = async (targetModel, targetConfig) => {
+        const runStream = async (targetModel, targetConfig, overrideContents = contents) => {
           const aiStream = await ai.models.generateContentStream({
             model: targetModel,
-            contents,
+            contents: overrideContents,
             config: targetConfig,
           });
 
@@ -1147,7 +1204,10 @@ async function createDesktopServer() {
         try {
           await runStream(model, primaryConfig);
         } catch (primaryErr) {
-          if (!aborted && !hasEmittedContent && model !== FALLBACK_MODEL && isQuotaOrRateLimitError(primaryErr)) {
+          if (!aborted && !hasEmittedContent && isInvalidImageError(primaryErr)) {
+            contents = toGeminiContents(body.messages, true);
+            await runStream(model, primaryConfig, contents);
+          } else if (!aborted && !hasEmittedContent && model !== FALLBACK_MODEL && isQuotaOrRateLimitError(primaryErr)) {
             const fallbackConfig = { systemInstruction };
             if (body.webSearch) {
               fallbackConfig.tools = [{ googleSearch: {} }];

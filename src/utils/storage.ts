@@ -588,6 +588,161 @@ export interface AuthSyncResult {
   callMeName: string;
 }
 
+export async function requestSignupCodeWithSync(
+  name: string,
+  email: string,
+  password: string
+): Promise<
+  | { ok: true; challengeToken: string; maskedEmail: string }
+  | { ok: false; error: string; emailNotConfigured?: boolean }
+> {
+  const cleanName = name.trim();
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanName) {
+    return { ok: false, error: 'Enter your full name.' };
+  }
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return { ok: false, error: 'Enter a valid email address.' };
+  }
+  if (password.length < 4) {
+    return { ok: false, error: 'Password must be at least 4 characters.' };
+  }
+
+  try {
+    const res = await fetch('/api/auth/register/request-code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: cleanName, email: cleanEmail, password }),
+    });
+    const rawText = await res.text();
+    type RequestCodePayload = {
+      synced?: boolean;
+      sent?: boolean;
+      challengeToken?: string;
+      maskedEmail?: string;
+      error?: string;
+      emailNotConfigured?: boolean;
+    };
+    let data: RequestCodePayload | null = null;
+    if (rawText) {
+      try {
+        data = JSON.parse(rawText) as RequestCodePayload;
+      } catch {
+        data = null;
+      }
+    }
+
+    if (!data || typeof data !== 'object') {
+      return {
+        ok: false,
+        error:
+          'Could not send the verification code because this site needs its latest server or Cloudflare build deployed.',
+      };
+    }
+
+    if (!data.synced) {
+      return {
+        ok: false,
+        emailNotConfigured: true,
+        error: 'Email verification is unavailable because cloud sync is not connected on this server yet.',
+      };
+    }
+
+    if (!res.ok || !data.sent || !data.challengeToken) {
+      return {
+        ok: false,
+        emailNotConfigured: Boolean(data.emailNotConfigured),
+        error: data.error || 'Could not send verification email.',
+      };
+    }
+
+    return {
+      ok: true,
+      challengeToken: data.challengeToken,
+      maskedEmail: data.maskedEmail || cleanEmail,
+    };
+  } catch {
+    return {
+      ok: false,
+      error: 'Could not reach the server to send a verification code. Check your connection and try again.',
+    };
+  }
+}
+
+export async function verifySignupCodeWithSync(
+  challengeToken: string,
+  code: string,
+  pendingSignup: { name: string; email: string; password: string }
+): Promise<
+  | { ok: true; account: UserAccount; usage: UsageStats; callMeName: string }
+  | { ok: false; error: string }
+> {
+  const cleanCode = code.replace(/\s+/g, '');
+  if (!/^\d{6}$/.test(cleanCode)) {
+    return { ok: false, error: 'Enter the 6-digit verification code from your email.' };
+  }
+
+  try {
+    const res = await fetch('/api/auth/register/verify-code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ challengeToken: challengeToken.trim(), code: cleanCode }),
+    });
+    const rawText = await res.text();
+    type VerifyCodePayload = {
+      synced?: boolean;
+      localOnly?: boolean;
+      verifiedAccount?: { name?: string; email?: string };
+      error?: string;
+      token?: string;
+      recoveryKey?: string;
+      account?: UserAccount;
+      usage?: UsageStats;
+      callMeName?: string;
+    };
+    let data: VerifyCodePayload | null = null;
+    if (rawText) {
+      try {
+        data = JSON.parse(rawText) as VerifyCodePayload;
+      } catch {
+        data = null;
+      }
+    }
+
+    if (!data || typeof data !== 'object' || !data.synced) {
+      return { ok: false, error: 'Could not reach the server to verify your code. Please try again.' };
+    }
+
+    if (res.ok && data.localOnly && data.verifiedAccount) {
+      return registerAccount(
+        data.verifiedAccount.name || pendingSignup.name,
+        data.verifiedAccount.email || pendingSignup.email,
+        pendingSignup.password
+      );
+    }
+
+    if (!res.ok || data.error || !data.account) {
+      return { ok: false, error: data.error || 'Could not verify that code.' };
+    }
+
+    if (data.token) saveAuthToken(data.token);
+    if (data.recoveryKey) saveRecoveryKeyForEmail(data.account.email, data.recoveryKey);
+    const usage = data.usage ? { ...DEFAULT_USAGE, ...data.usage } : { ...DEFAULT_USAGE, periodStart: Date.now() };
+    const callMeName = data.callMeName || '';
+    upsertAccountInDb(data.account, {
+      passwordHash: simpleHash(pendingSignup.password),
+      recoveryKey: data.recoveryKey,
+      usage,
+      callMeName,
+    });
+    saveCurrentAccount(data.account);
+    saveUsage(usage);
+    return { ok: true, account: data.account, usage, callMeName };
+  } catch {
+    return { ok: false, error: 'Network error while verifying your code. Please try again.' };
+  }
+}
+
 export async function registerAccountWithSync(
   name: string,
   email: string,

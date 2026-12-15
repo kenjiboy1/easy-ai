@@ -108,7 +108,8 @@ async function readFileAsAttachment(file: File): Promise<Attachment> {
 
   return new Promise((resolve, reject) => {
     const id = `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const isImage = file.type.startsWith('image/');
+    const isSvg = file.type === 'image/svg+xml' || lower.endsWith('.svg');
+    const isImage = !isSvg && file.type.startsWith('image/');
     const isPdf = file.type === 'application/pdf' || lower.endsWith('.pdf');
 
     const reader = new FileReader();
@@ -478,12 +479,22 @@ export default function App() {
       const payloadMessages = historyMessages.map((m) => ({
         role: m.role,
         content: m.content,
-        attachments: m.attachments?.map((a) => ({
-          name: a.name,
-          mimeType: a.mimeType,
-          kind: a.kind,
-          data: a.data,
-        })),
+        attachments: m.attachments?.map((a) => {
+          if ((a.kind === 'image' || a.kind === 'pdf') && (!a.data || !a.data.trim())) {
+            return {
+              name: a.name,
+              mimeType: 'text/plain',
+              kind: 'text' as const,
+              data: '[Previously attached media unavailable in history]',
+            };
+          }
+          return {
+            name: a.name,
+            mimeType: a.mimeType,
+            kind: a.kind,
+            data: a.data,
+          };
+        }),
       }));
 
       const effectiveCustomInstructions = [

@@ -56,12 +56,13 @@ import {
   loginAccountWithSync,
   OWNER_EMAIL,
   PLAN_CATALOG,
-  registerAccountWithSync,
   requestPasswordResetEmail,
+  requestSignupCodeWithSync,
   ROLE_LABELS,
   rotateRecoveryKeyWithSync,
   updateAdminUser,
   verifyPasswordResetTokenWithSync,
+  verifySignupCodeWithSync,
 } from '../utils/storage';
 import { MODEL_PRESETS, WRITING_STYLES } from './Composer';
 import { EasyMark } from './EasyMark';
@@ -2239,6 +2240,7 @@ interface AuthModalProps {
 }
 
 type ResetStage = 'request-email' | 'email-sent' | 'confirm-token';
+type SignupStage = 'form' | 'verify-code';
 
 export const AuthModal: React.FC<AuthModalProps> = ({
   initialMode,
@@ -2256,6 +2258,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [verifyingResetToken, setVerifyingResetToken] = useState<boolean>(Boolean(initialResetToken));
   const [resetTokenValid, setResetTokenValid] = useState<boolean>(false);
   const [resetMaskedEmail, setResetMaskedEmail] = useState<string>('');
+
+  const [signupStage, setSignupStage] = useState<SignupStage>('form');
+  const [signupChallengeToken, setSignupChallengeToken] = useState('');
+  const [signupMaskedEmail, setSignupMaskedEmail] = useState('');
+  const [verificationCode, setVerificationCode] = useState('');
+  const [resendNotice, setResendNotice] = useState<string | null>(null);
+  const [resendingCode, setResendingCode] = useState(false);
 
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -2291,6 +2300,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     if (!initialResetToken) {
       setMode(initialMode);
       setResetStage('request-email');
+      setSignupStage('form');
+      setSignupChallengeToken('');
+      setSignupMaskedEmail('');
+      setVerificationCode('');
+      setResendNotice(null);
       setError(null);
     }
   }, [initialMode, initialResetToken]);
@@ -2320,10 +2334,31 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setError(null);
   };
 
+  const handleResendSignupCode = async () => {
+    if (resendingCode || submitting) return;
+    setError(null);
+    setResendNotice(null);
+    setResendingCode(true);
+    try {
+      const res = await requestSignupCodeWithSync(name, email, password);
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setSignupChallengeToken(res.challengeToken);
+      setSignupMaskedEmail(res.maskedEmail);
+      setVerificationCode('');
+      setResendNotice('A new 6-digit verification code was sent to your inbox.');
+    } finally {
+      setResendingCode(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
     setError(null);
+    setResendNotice(null);
 
     if (mode === 'reset') {
       if (resetStage === 'request-email') {
@@ -2369,12 +2404,33 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setSubmitting(true);
     try {
       if (mode === 'signup') {
-        const res = await registerAccountWithSync(name, email, password);
-        if (!res.ok) {
-          setError(res.error);
+        if (signupStage === 'form') {
+          const res = await requestSignupCodeWithSync(name, email, password);
+          if (!res.ok) {
+            setError(res.error);
+            return;
+          }
+          setSignupChallengeToken(res.challengeToken);
+          setSignupMaskedEmail(res.maskedEmail);
+          setVerificationCode('');
+          setSignupStage('verify-code');
           return;
         }
-        onSuccess({ account: res.account, usage: res.usage, callMeName: res.callMeName });
+
+        const verifyRes = await verifySignupCodeWithSync(signupChallengeToken, verificationCode, {
+          name,
+          email,
+          password,
+        });
+        if (!verifyRes.ok) {
+          setError(verifyRes.error);
+          return;
+        }
+        onSuccess({
+          account: verifyRes.account,
+          usage: verifyRes.usage,
+          callMeName: verifyRes.callMeName,
+        });
       } else {
         const res = await loginAccountWithSync(email, password);
         if (!res.ok) {
@@ -2398,7 +2454,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               {mode === 'login'
                 ? 'Log in to EasyAI'
                 : mode === 'signup'
-                  ? 'Create your EasyAI account'
+                  ? signupStage === 'verify-code'
+                    ? 'Verify your email'
+                    : 'Create your EasyAI account'
                   : resetStage === 'confirm-token'
                     ? 'Choose a new password'
                     : 'Reset your password'}
@@ -2413,6 +2471,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 type="button"
                 onClick={() => {
                   setMode('login');
+                  setSignupStage('form');
+                  setSignupChallengeToken('');
+                  setVerificationCode('');
+                  setResendNotice(null);
                   setError(null);
                 }}
                 className={`flex-1 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
@@ -2427,6 +2489,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 type="button"
                 onClick={() => {
                   setMode('signup');
+                  setSignupStage('form');
+                  setSignupChallengeToken('');
+                  setVerificationCode('');
+                  setResendNotice(null);
                   setError(null);
                 }}
                 className={`flex-1 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
@@ -2676,6 +2742,83 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </button>
               </>
             )
+          ) : mode === 'signup' && signupStage === 'verify-code' ? (
+            <div className="space-y-4">
+              <div className="p-4 rounded-xl border border-[#2563EB]/25 bg-[#2563EB]/[0.07] space-y-2 text-center">
+                <div className="w-9 h-9 rounded-full bg-[#2563EB]/15 text-[#2563EB] dark:text-[#38BDF8] flex items-center justify-center mx-auto">
+                  <Mail className="w-4 h-4" />
+                </div>
+                <p className="text-sm font-semibold text-[#1A1917] dark:text-[#F4F3EF]">
+                  Check your email
+                </p>
+                <p className="text-xs text-[#4A4741] dark:text-[#C5C7CE] leading-relaxed">
+                  We sent a 6-digit verification code to{' '}
+                  <span className="font-semibold text-[#1A1917] dark:text-[#F4F3EF]">
+                    {signupMaskedEmail || email}
+                  </span>
+                  . Enter it below within 10 minutes to finish creating your account.
+                </p>
+              </div>
+
+              {resendNotice && (
+                <div className="px-3.5 py-2.5 rounded-xl border border-[#10B981]/30 bg-[#10B981]/10 text-xs text-[#059669] dark:text-[#34D399]">
+                  {resendNotice}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-[#4A4741] dark:text-[#C5C7CE] mb-1.5">
+                  6-Digit Verification Code
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  required
+                  maxLength={6}
+                  value={verificationCode}
+                  onChange={(e) => {
+                    const digits = e.target.value.replace(/\D/g, '').slice(0, 6);
+                    setVerificationCode(digits);
+                    if (error) setError(null);
+                  }}
+                  placeholder="000000"
+                  className="w-full px-3.5 py-3 rounded-xl border border-[#1A1917]/14 dark:border-[#FFFFFF]/14 bg-white dark:bg-[#111317] text-center font-mono-tabular text-lg font-semibold tracking-[0.4em] text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={submitting || verificationCode.length !== 6}
+                className="w-full py-2.5 rounded-xl text-sm font-medium bg-[#2563EB] text-white hover:bg-[#1D4ED8] transition-colors cursor-pointer disabled:opacity-60"
+              >
+                {submitting ? 'Verifying code…' : 'Verify & create account'}
+              </button>
+
+              <div className="flex items-center justify-between gap-2 text-xs pt-0.5">
+                <button
+                  type="button"
+                  disabled={resendingCode || submitting}
+                  onClick={() => void handleResendSignupCode()}
+                  className="text-[#2563EB] dark:text-[#38BDF8] hover:underline cursor-pointer disabled:opacity-60"
+                >
+                  {resendingCode ? 'Sending new code…' : 'Resend code'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSignupStage('form');
+                    setSignupChallengeToken('');
+                    setVerificationCode('');
+                    setResendNotice(null);
+                    setError(null);
+                  }}
+                  className="text-[#6E6A63] dark:text-[#8B8F9A] hover:text-[#1A1917] dark:hover:text-[#F4F3EF] cursor-pointer"
+                >
+                  Change details
+                </button>
+              </div>
+            </div>
           ) : (
             <>
               {mode === 'signup' && (
@@ -2687,7 +2830,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     type="text"
                     required
                     value={name}
-                    onChange={(e) => setName(e.target.value)}
+                    onChange={(e) => {
+                      setName(e.target.value);
+                      if (error) setError(null);
+                    }}
                     placeholder="Alex Morgan"
                     className="w-full px-3.5 py-2.5 rounded-xl border border-[#1A1917]/14 dark:border-[#FFFFFF]/14 bg-white dark:bg-[#111317] text-sm text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
                   />
@@ -2733,7 +2879,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   required
                   minLength={4}
                   value={password}
-                  onChange={(e) => setPassword(e.target.value)}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (error) setError(null);
+                  }}
                   placeholder="••••••••"
                   className="w-full px-3.5 py-2.5 rounded-xl border border-[#1A1917]/14 dark:border-[#FFFFFF]/14 bg-white dark:bg-[#111317] text-sm text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
                 />
@@ -2747,10 +2896,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 {submitting
                   ? mode === 'login'
                     ? 'Logging in…'
-                    : 'Creating account…'
+                    : 'Sending verification code…'
                   : mode === 'login'
                     ? 'Log in'
-                    : 'Sign up'}
+                    : 'Continue'}
               </button>
             </>
           )}

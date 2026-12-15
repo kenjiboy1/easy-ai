@@ -146,19 +146,46 @@ function mapPresetToConfig(preset: ModelPresetId, extendedThinking: boolean): {
   };
 }
 
-function toGeminiContents(messages: IncomingMessage[]) {
+const SUPPORTED_INLINE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/heic',
+  'image/heif',
+  'application/pdf',
+]);
+
+function normalizeInlineMime(mimeType: string): string {
+  const clean = String(mimeType || '').split(';')[0].trim().toLowerCase();
+  return clean === 'image/jpg' ? 'image/jpeg' : clean;
+}
+
+function toGeminiContents(messages: IncomingMessage[], stripInlineMedia = false) {
   return messages.map((msg) => {
     const parts: Array<Record<string, unknown>> = [];
 
     if (msg.attachments && msg.attachments.length > 0) {
       for (const att of msg.attachments) {
         if (att.kind === 'image' || att.kind === 'pdf') {
-          parts.push({
-            inlineData: {
-              mimeType: att.mimeType,
-              data: att.data,
-            },
-          });
+          const normMime = normalizeInlineMime(att.mimeType);
+          const cleanData = typeof att.data === 'string' ? att.data.trim() : '';
+          if (
+            !stripInlineMedia &&
+            cleanData.length > 0 &&
+            SUPPORTED_INLINE_MIMES.has(normMime)
+          ) {
+            parts.push({
+              inlineData: {
+                mimeType: normMime,
+                data: cleanData,
+              },
+            });
+          } else {
+            parts.push({
+              text: `[Attached file: ${att.name} (${normMime || att.kind})]`,
+            });
+          }
         } else if (att.kind === 'zip') {
           parts.push({
             text: `[Attached ZIP archive: ${att.name}]\n${att.data}`,
@@ -194,6 +221,16 @@ function getAiClient(env: Env): GoogleGenAI {
 }
 
 const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+
+function isInvalidImageError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('unable to process input image') ||
+    lower.includes('invalid image') ||
+    lower.includes('unsupported mime type')
+  );
+}
 
 function isQuotaOrRateLimitError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
@@ -286,6 +323,11 @@ const ALLOWED_PLANS: Array<'free' | 'pro' | 'max'> = ['free', 'pro', 'max'];
 const LOCAL_RESET_PWD_SENTINEL = '__easyai_local_reset__';
 const usedLocalResetNonces = new Set<string>();
 const recentLocalResetEmails = new Map<string, number>();
+const SIGNUP_CODE_TTL_MS = 10 * 60 * 1000;
+const SIGNUP_RESEND_COOLDOWN_MS = 30 * 1000;
+const MAX_SIGNUP_VERIFY_ATTEMPTS = 5;
+const localSignupChallenges = new Map<string, { attempts: number; used: boolean; exp: number }>();
+const recentLocalSignupEmails = new Map<string, number>();
 
 function emptyUsage(): SyncedUsage {
   return {
@@ -553,38 +595,121 @@ function parseFromAddress(rawFrom: string): { name: string; email: string } {
   return { name: 'EasyAI', email: rawFrom.trim() };
 }
 
-async function sendPasswordResetEmail(
+function generateSixDigitCode(): string {
+  const maxValid = Math.floor(0x100000000 / 900000) * 900000;
+  const buf = new Uint32Array(1);
+  while (true) {
+    crypto.getRandomValues(buf);
+    if (buf[0] < maxValid) {
+      return String(100000 + (buf[0] % 900000));
+    }
+  }
+}
+
+async function signSignupVerifyToken(
+  payload: {
+    name: string;
+    email: string;
+    passwordHash: string;
+    code: string;
+    nonce: string;
+    exp: number;
+  },
+  secret: string
+): Promise<string> {
+  const codeHash = await sha256Hex(`${payload.nonce}:${payload.code}`);
+  const payloadStr = JSON.stringify({
+    purpose: 'signup_verify',
+    name: payload.name,
+    email: payload.email,
+    passwordHash: payload.passwordHash,
+    codeHash,
+    nonce: payload.nonce,
+    exp: payload.exp,
+  });
+  const payloadB64 = toBase64Url(new TextEncoder().encode(payloadStr));
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payloadB64));
+  return `${payloadB64}.${toBase64Url(new Uint8Array(sig))}`;
+}
+
+async function verifySignupVerifyToken(
+  token: string,
+  secret: string
+): Promise<{
+  name: string;
+  email: string;
+  passwordHash: string;
+  codeHash: string;
+  nonce: string;
+  exp: number;
+} | null> {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  try {
+    const key = await crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['verify']
+    );
+    const ok = await crypto.subtle.verify(
+      'HMAC',
+      key,
+      fromBase64Url(sigB64),
+      new TextEncoder().encode(payloadB64)
+    );
+    if (!ok) return null;
+    const parsed = JSON.parse(new TextDecoder().decode(fromBase64Url(payloadB64))) as {
+      purpose?: string;
+      name?: string;
+      email?: string;
+      passwordHash?: string;
+      codeHash?: string;
+      nonce?: string;
+      exp?: number;
+    };
+    if (
+      parsed.purpose !== 'signup_verify' ||
+      typeof parsed.name !== 'string' ||
+      typeof parsed.email !== 'string' ||
+      typeof parsed.passwordHash !== 'string' ||
+      typeof parsed.codeHash !== 'string' ||
+      typeof parsed.nonce !== 'string' ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp <= Date.now()
+    ) {
+      return null;
+    }
+    return {
+      name: parsed.name,
+      email: parsed.email,
+      passwordHash: parsed.passwordHash,
+      codeHash: parsed.codeHash,
+      nonce: parsed.nonce,
+      exp: parsed.exp,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function deliverEmail(
   env: Env,
   toEmail: string,
   userName: string,
-  resetUrl: string
+  subject: string,
+  text: string,
+  html: string
 ): Promise<void> {
-  const safeName = escapeHtml(userName || 'there');
-  const subject = 'Reset your EasyAI password';
-  const text = `Hi ${userName || 'there'},\n\nWe received a request to reset your EasyAI password.\nOpen the link below within 30 minutes to choose a new password:\n\n${resetUrl}\n\nIf you didn't request this, you can safely ignore this email.`;
-  const html = `
-    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; color: #1A1917; background: #FAF9F5; border-radius: 12px;">
-      <h2 style="margin: 0 0 12px; font-size: 20px;">Reset your EasyAI password</h2>
-      <p style="margin: 0 0 16px; font-size: 14px; line-height: 1.5; color: #4A4741;">
-        Hi ${safeName}, we received a request to reset the password for your EasyAI account. Click the button below within 30 minutes to set a new password.
-      </p>
-      <p style="margin: 0 0 20px;">
-        <a href="${escapeHtml(resetUrl)}" style="display: inline-block; padding: 11px 20px; border-radius: 10px; background: #2563EB; color: #FFFFFF; text-decoration: none; font-size: 14px; font-weight: 600;">
-          Reset Password
-        </a>
-      </p>
-      <p style="margin: 0 0 8px; font-size: 12px; color: #6E6A63;">
-        Or copy and paste this link into your browser:
-      </p>
-      <p style="margin: 0 0 16px; font-size: 12px; word-break: break-all; color: #2563EB;">
-        ${escapeHtml(resetUrl)}
-      </p>
-      <p style="margin: 0; font-size: 12px; color: #8E887E;">
-        If you did not request a password reset, you can safely ignore this email.
-      </p>
-    </div>
-  `.trim();
-
   const resendKey = (env.RESEND_API_KEY || '').trim();
   if (resendKey) {
     const from = (env.EMAIL_FROM || '').trim() || 'EasyAI <onboarding@resend.dev>';
@@ -654,6 +779,71 @@ async function sendPasswordResetEmail(
   }
 
   throw new Error('No email delivery provider is configured.');
+}
+
+async function sendPasswordResetEmail(
+  env: Env,
+  toEmail: string,
+  userName: string,
+  resetUrl: string
+): Promise<void> {
+  const safeName = escapeHtml(userName || 'there');
+  const subject = 'Reset your EasyAI password';
+  const text = `Hi ${userName || 'there'},\n\nWe received a request to reset your EasyAI password.\nOpen the link below within 30 minutes to choose a new password:\n\n${resetUrl}\n\nIf you didn't request this, you can safely ignore this email.`;
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; color: #1A1917; background: #FAF9F5; border-radius: 12px;">
+      <h2 style="margin: 0 0 12px; font-size: 20px;">Reset your EasyAI password</h2>
+      <p style="margin: 0 0 16px; font-size: 14px; line-height: 1.5; color: #4A4741;">
+        Hi ${safeName}, we received a request to reset the password for your EasyAI account. Click the button below within 30 minutes to set a new password.
+      </p>
+      <p style="margin: 0 0 20px;">
+        <a href="${escapeHtml(resetUrl)}" style="display: inline-block; padding: 11px 20px; border-radius: 10px; background: #2563EB; color: #FFFFFF; text-decoration: none; font-size: 14px; font-weight: 600;">
+          Reset Password
+        </a>
+      </p>
+      <p style="margin: 0 0 8px; font-size: 12px; color: #6E6A63;">
+        Or copy and paste this link into your browser:
+      </p>
+      <p style="margin: 0 0 16px; font-size: 12px; word-break: break-all; color: #2563EB;">
+        ${escapeHtml(resetUrl)}
+      </p>
+      <p style="margin: 0; font-size: 12px; color: #8E887E;">
+        If you did not request a password reset, you can safely ignore this email.
+      </p>
+    </div>
+  `.trim();
+
+  await deliverEmail(env, toEmail, userName, subject, text, html);
+}
+
+async function sendSignupVerificationEmail(
+  env: Env,
+  toEmail: string,
+  userName: string,
+  code: string
+): Promise<void> {
+  const safeName = escapeHtml(userName || 'there');
+  const safeCode = escapeHtml(code);
+  const subject = 'Your EasyAI verification code';
+  const text = `Hi ${userName || 'there'},\n\nEnter this 6-digit verification code in EasyAI within 10 minutes to verify your email and finish creating your account:\n\n${code}\n\nIf you did not sign up for EasyAI, you can safely ignore this email.`;
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; color: #1A1917; background: #FAF9F5; border-radius: 12px;">
+      <h2 style="margin: 0 0 12px; font-size: 20px;">Verify your EasyAI email</h2>
+      <p style="margin: 0 0 16px; font-size: 14px; line-height: 1.5; color: #4A4741;">
+        Hi ${safeName}, enter the 6-digit verification code below within 10 minutes to finish creating your EasyAI account.
+      </p>
+      <div style="margin: 0 0 20px; padding: 16px 20px; border-radius: 12px; background: #FFFFFF; border: 1px solid #E5E2DA; text-align: center;">
+        <span style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 28px; font-weight: 700; letter-spacing: 6px; color: #1A1917;">
+          ${safeCode}
+        </span>
+      </div>
+      <p style="margin: 0; font-size: 12px; color: #8E887E;">
+        If you did not request an EasyAI account, you can safely ignore this email.
+      </p>
+    </div>
+  `.trim();
+
+  await deliverEmail(env, toEmail, userName, subject, text, html);
 }
 
 async function ensureAdminInKv(kv: KvNamespaceLike): Promise<StoredSyncAccount> {
@@ -1013,6 +1203,299 @@ export default {
           });
         } catch {
           return Response.json({ synced: true, error: 'Invalid password reset payload.' }, { status: 400 });
+        }
+      }
+
+      if (url.pathname === '/api/auth/register/request-code' && request.method === 'POST') {
+        if (!isEmailDeliveryConfigured(env)) {
+          return Response.json(
+            {
+              synced: true,
+              sent: false,
+              emailNotConfigured: true,
+              error:
+                'Email verification is not enabled on this server yet. Add RESEND_API_KEY (or SENDGRID_API_KEY / BREVO_API_KEY) in Cloudflare Secrets so verification codes can be delivered to your inbox.',
+            },
+            { status: 200 }
+          );
+        }
+        try {
+          const body = (await request.json().catch(() => ({}))) as {
+            name?: string;
+            email?: string;
+            password?: string;
+          };
+          const cleanName = String(body.name || '').trim();
+          const cleanEmail = String(body.email || '').trim().toLowerCase();
+          const password = typeof body.password === 'string' ? body.password : '';
+
+          if (!cleanName || cleanName.length > 80) {
+            return Response.json({ synced: true, sent: false, error: 'Enter your full name.' }, { status: 400 });
+          }
+          if (!cleanEmail || cleanEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+            return Response.json({ synced: true, sent: false, error: 'Enter a valid email address.' }, { status: 400 });
+          }
+          if (password.length < 4 || password.length > 128) {
+            return Response.json(
+              { synced: true, sent: false, error: 'Password must be 4 to 128 characters.' },
+              { status: 400 }
+            );
+          }
+          if (cleanEmail === 'admin' || cleanEmail === OWNER_EMAIL) {
+            return Response.json(
+              { synced: true, sent: false, error: 'An account with this email already exists. Please log in.' },
+              { status: 409 }
+            );
+          }
+
+          const now = Date.now();
+          if (kv) {
+            const existing = await kv.get(`acc:${cleanEmail}`);
+            if (existing) {
+              return Response.json(
+                { synced: true, sent: false, error: 'An account with this email already exists. Please log in.' },
+                { status: 409 }
+              );
+            }
+            const rlRaw = await kv.get(`signup_rl:${cleanEmail}`).catch(() => null);
+            if (rlRaw) {
+              try {
+                const rl = JSON.parse(rlRaw) as { lastSentAt?: number };
+                if (rl.lastSentAt && now - rl.lastSentAt < SIGNUP_RESEND_COOLDOWN_MS) {
+                  const waitSec = Math.ceil((SIGNUP_RESEND_COOLDOWN_MS - (now - rl.lastSentAt)) / 1000);
+                  return Response.json(
+                    {
+                      synced: true,
+                      sent: false,
+                      error: `Please wait ${waitSec}s before requesting another verification code.`,
+                    },
+                    { status: 429 }
+                  );
+                }
+              } catch {
+                // Ignore malformed rate-limit record
+              }
+            }
+          } else {
+            const lastSent = recentLocalSignupEmails.get(cleanEmail) || 0;
+            if (lastSent && now - lastSent < SIGNUP_RESEND_COOLDOWN_MS) {
+              const waitSec = Math.ceil((SIGNUP_RESEND_COOLDOWN_MS - (now - lastSent)) / 1000);
+              return Response.json(
+                {
+                  synced: true,
+                  sent: false,
+                  error: `Please wait ${waitSec}s before requesting another verification code.`,
+                },
+                { status: 429 }
+              );
+            }
+          }
+
+          const code = generateSixDigitCode();
+          const nonce = generateRandomHex(16);
+          const exp = now + SIGNUP_CODE_TTL_MS;
+          const challengeToken = await signSignupVerifyToken(
+            {
+              name: cleanName,
+              email: cleanEmail,
+              passwordHash: await sha256Hex(password),
+              code,
+              nonce,
+              exp,
+            },
+            authSecret
+          );
+
+          try {
+            await sendSignupVerificationEmail(env, cleanEmail, cleanName, code);
+          } catch (err) {
+            console.error('Worker failed to send signup verification email:', err);
+            return Response.json(
+              {
+                synced: true,
+                sent: false,
+                error: 'Could not send verification email. Check your email provider settings and try again.',
+              },
+              { status: 502 }
+            );
+          }
+
+          if (kv) {
+            await kv.put(`signup_ch:${nonce}`, JSON.stringify({ attempts: 0, used: false, exp }));
+            await kv.put(`signup_rl:${cleanEmail}`, JSON.stringify({ lastSentAt: now }));
+          } else {
+            if (localSignupChallenges.size > 500) {
+              for (const [k, v] of localSignupChallenges.entries()) {
+                if (v.exp <= now || v.used) localSignupChallenges.delete(k);
+              }
+              if (localSignupChallenges.size > 500) localSignupChallenges.clear();
+            }
+            localSignupChallenges.set(nonce, { attempts: 0, used: false, exp });
+            if (recentLocalSignupEmails.size > 500) recentLocalSignupEmails.clear();
+            recentLocalSignupEmails.set(cleanEmail, now);
+          }
+
+          return Response.json({
+            synced: true,
+            sent: true,
+            localOnly: !kv,
+            challengeToken,
+            maskedEmail: maskEmailAddress(cleanEmail),
+          });
+        } catch {
+          return Response.json({ synced: true, sent: false, error: 'Invalid request payload.' }, { status: 400 });
+        }
+      }
+
+      if (url.pathname === '/api/auth/register/verify-code' && request.method === 'POST') {
+        try {
+          const body = (await request.json().catch(() => ({}))) as {
+            challengeToken?: string;
+            code?: string;
+            usage?: Partial<SyncedUsage>;
+            callMeName?: string;
+          };
+          const challengeToken = typeof body.challengeToken === 'string' ? body.challengeToken.trim() : '';
+          const cleanCode = String(body.code || '').replace(/\s+/g, '');
+
+          if (!/^\d{6}$/.test(cleanCode)) {
+            return Response.json(
+              { synced: true, error: 'Enter the 6-digit verification code from your email.' },
+              { status: 400 }
+            );
+          }
+
+          const parsed = await verifySignupVerifyToken(challengeToken, authSecret);
+          if (!parsed) {
+            return Response.json(
+              {
+                synced: true,
+                error: 'This verification code is invalid or has expired. Request a new code to continue.',
+              },
+              { status: 400 }
+            );
+          }
+
+          let tracker: { attempts: number; used: boolean; exp: number } = {
+            attempts: 0,
+            used: false,
+            exp: parsed.exp,
+          };
+          if (kv) {
+            const rawTracker = await kv.get(`signup_ch:${parsed.nonce}`).catch(() => null);
+            if (rawTracker) {
+              try {
+                const parsedTracker = JSON.parse(rawTracker) as { attempts?: number; used?: boolean; exp?: number };
+                tracker = {
+                  attempts: Number(parsedTracker.attempts) || 0,
+                  used: Boolean(parsedTracker.used),
+                  exp: Number(parsedTracker.exp) || parsed.exp,
+                };
+              } catch {
+                // Keep default
+              }
+            }
+          } else {
+            tracker = localSignupChallenges.get(parsed.nonce) || tracker;
+          }
+
+          if (tracker.used) {
+            return Response.json(
+              {
+                synced: true,
+                error: 'This verification code has already been used. Request a new code if needed.',
+              },
+              { status: 400 }
+            );
+          }
+          if (tracker.attempts >= MAX_SIGNUP_VERIFY_ATTEMPTS) {
+            return Response.json(
+              {
+                synced: true,
+                error: 'Too many incorrect code attempts. Please request a new verification code.',
+              },
+              { status: 429 }
+            );
+          }
+
+          const candidateHash = await sha256Hex(`${parsed.nonce}:${cleanCode}`);
+          if (!safeEqualStr(candidateHash, parsed.codeHash)) {
+            tracker.attempts += 1;
+            if (tracker.attempts >= MAX_SIGNUP_VERIFY_ATTEMPTS) {
+              tracker.used = true;
+            }
+            if (kv) {
+              await kv.put(`signup_ch:${parsed.nonce}`, JSON.stringify(tracker));
+            } else {
+              localSignupChallenges.set(parsed.nonce, tracker);
+            }
+            return Response.json(
+              {
+                synced: true,
+                error:
+                  tracker.attempts >= MAX_SIGNUP_VERIFY_ATTEMPTS
+                    ? 'Too many incorrect code attempts. Please request a new verification code.'
+                    : 'Incorrect verification code. Please check your email and try again.',
+              },
+              { status: 400 }
+            );
+          }
+
+          tracker.used = true;
+          if (kv) {
+            await kv.put(`signup_ch:${parsed.nonce}`, JSON.stringify(tracker));
+          } else {
+            localSignupChallenges.set(parsed.nonce, tracker);
+          }
+
+          if (parsed.email === 'admin' || parsed.email === OWNER_EMAIL) {
+            return Response.json(
+              { synced: true, error: 'An account with this email already exists. Please log in.' },
+              { status: 409 }
+            );
+          }
+
+          if (!kv) {
+            return Response.json({
+              synced: true,
+              localOnly: true,
+              verifiedAccount: {
+                name: parsed.name,
+                email: parsed.email,
+              },
+            });
+          }
+
+          const existing = await kv.get(`acc:${parsed.email}`);
+          if (existing) {
+            return Response.json(
+              { synced: true, error: 'An account with this email already exists. Please log in.' },
+              { status: 409 }
+            );
+          }
+
+          const now = Date.now();
+          const recoveryKey = generateRecoveryKey();
+          const acc: StoredSyncAccount = {
+            id: `usr_${now}`,
+            name: parsed.name,
+            email: parsed.email,
+            role: 'user',
+            plan: 'free',
+            billingCycle: 'monthly',
+            createdAt: now,
+            updatedAt: now,
+            callMeName: String(body.callMeName || '').trim(),
+            passwordHash: parsed.passwordHash,
+            recoveryKey,
+            usage: mergeUsageStats(emptyUsage(), body.usage),
+          };
+          await kv.put(`acc:${parsed.email}`, JSON.stringify(acc));
+          await recordAccountInIndex(kv, parsed.email);
+          const token = await signSessionToken(parsed.email, authSecret);
+          return Response.json({ synced: true, token, recoveryKey, ...stripPassword(acc) });
+        } catch {
+          return Response.json({ synced: true, error: 'Invalid verification payload.' }, { status: 400 });
         }
       }
 
@@ -1528,7 +2011,7 @@ export default {
               primaryConfig.tools = [{ googleSearch: {} }];
             }
 
-            const contents = toGeminiContents(body.messages);
+            let contents = toGeminiContents(body.messages);
             const seenUris = new Set<string>();
             const collectedSources: Array<{ uri: string; title: string }> = [];
             let latestUsage: {
@@ -1540,11 +2023,12 @@ export default {
 
             const runStream = async (
               targetModel: string,
-              targetConfig: Record<string, unknown>
+              targetConfig: Record<string, unknown>,
+              overrideContents = contents
             ) => {
               const aiStream = await ai.models.generateContentStream({
                 model: targetModel,
-                contents,
+                contents: overrideContents,
                 config: targetConfig,
               });
 
@@ -1602,7 +2086,10 @@ export default {
             try {
               await runStream(model, primaryConfig);
             } catch (primaryErr: unknown) {
-              if (!hasEmittedContent && model !== FALLBACK_MODEL && isQuotaOrRateLimitError(primaryErr)) {
+              if (!hasEmittedContent && isInvalidImageError(primaryErr)) {
+                contents = toGeminiContents(body.messages, true);
+                await runStream(model, primaryConfig, contents);
+              } else if (!hasEmittedContent && model !== FALLBACK_MODEL && isQuotaOrRateLimitError(primaryErr)) {
                 const fallbackConfig: Record<string, unknown> = { systemInstruction };
                 if (body.webSearch) {
                   fallbackConfig.tools = [{ googleSearch: {} }];

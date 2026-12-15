@@ -53,6 +53,7 @@ import {
   getAccountTokenLimit,
   getRoleLabel,
   getSavedLocalAccounts,
+  hasSyncedSessionToken,
   isOwnerAccount,
   loadRecoveryKeyForEmail,
   loginAccountWithSync,
@@ -801,6 +802,11 @@ interface UserBasePanelProps {
 const UserBasePanel: React.FC<UserBasePanelProps> = ({ currentAccount, onAdminSelfUpdated }) => {
   const [users, setUsers] = useState<AdminManagedUser[]>([]);
   const [synced, setSynced] = useState(true);
+  const [needsAdminReauth, setNeedsAdminReauth] = useState(false);
+  const [kvNotBound, setKvNotBound] = useState(false);
+  const [reauthPassword, setReauthPassword] = useState('');
+  const [reauthing, setReauthing] = useState(false);
+  const [reauthError, setReauthError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
@@ -811,6 +817,8 @@ const UserBasePanel: React.FC<UserBasePanelProps> = ({ currentAccount, onAdminSe
     try {
       const res = await fetchAdminUsers();
       setSynced(res.synced);
+      setNeedsAdminReauth(Boolean(res.needsAdminReauth));
+      setKvNotBound(Boolean(res.kvNotBound));
       if (res.error) {
         setError(res.error);
         setUsers([]);
@@ -825,6 +833,25 @@ const UserBasePanel: React.FC<UserBasePanelProps> = ({ currentAccount, onAdminSe
   useEffect(() => {
     void loadUsers();
   }, [loadUsers]);
+
+  const handleAdminReauth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reauthPassword || reauthing) return;
+    setReauthing(true);
+    setReauthError(null);
+    try {
+      const loginRes = await loginAccountWithSync(OWNER_EMAIL, reauthPassword);
+      if (!loginRes.ok) {
+        setReauthError(loginRes.error || 'Incorrect admin password.');
+        return;
+      }
+      setReauthPassword('');
+      onAdminSelfUpdated?.({ account: loginRes.account, usage: loginRes.usage });
+      await loadUsers();
+    } finally {
+      setReauthing(false);
+    }
+  };
 
   const filteredUsers = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -891,9 +918,48 @@ const UserBasePanel: React.FC<UserBasePanelProps> = ({ currentAccount, onAdminSe
         </button>
       </div>
 
-      {!synced && !loading && (
+      {!synced && !loading && needsAdminReauth && (
+        <form
+          onSubmit={(e) => void handleAdminReauth(e)}
+          className="p-3.5 rounded-xl border border-[#2563EB]/30 bg-[#2563EB]/[0.06] space-y-2.5"
+        >
+          <p className="text-xs font-medium text-[#1A1917] dark:text-[#F4F3EF]">
+            Live server connected — confirm your admin password to sync all cloud accounts from other browsers &amp; devices:
+          </p>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="password"
+              value={reauthPassword}
+              onChange={(e) => {
+                setReauthPassword(e.target.value);
+                if (reauthError) setReauthError(null);
+              }}
+              placeholder="Admin password"
+              className="flex-1 px-3 py-1.5 rounded-lg border border-[#1A1917]/15 dark:border-[#FFFFFF]/15 bg-white dark:bg-[#17191F] text-xs text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
+            />
+            <button
+              type="submit"
+              disabled={reauthing || !reauthPassword}
+              className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-[#2563EB] hover:bg-[#1D4ED8] text-white cursor-pointer disabled:opacity-60 shrink-0"
+            >
+              {reauthing ? 'Connecting…' : 'Sync live accounts'}
+            </button>
+          </div>
+          {reauthError && (
+            <p className="text-xs text-[#DC2626] dark:text-[#FCA5A5]">{reauthError}</p>
+          )}
+        </form>
+      )}
+
+      {!synced && !loading && kvNotBound && (
+        <div className="px-3.5 py-2.5 rounded-xl border border-[#F59E0B]/30 bg-[#F59E0B]/[0.07] text-xs text-[#92400E] dark:text-[#FCD34D]">
+          Cloud database (<code>EASYAI_KV</code>) is not active on this Cloudflare deployment yet. Push the latest code or redeploy in Cloudflare so accounts sync across different websites and devices.
+        </div>
+      )}
+
+      {!synced && !loading && !needsAdminReauth && !kvNotBound && (
         <div className="px-3.5 py-2.5 rounded-xl border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#1A1917]/[0.03] dark:bg-white/[0.03] text-xs text-[#6E6A63] dark:text-[#8B8F9A]">
-          Offline / local mode — showing all cached &amp; local accounts on this device. Changes are saved locally.
+          Offline mode — showing all cached &amp; local accounts on this device. Changes are saved locally.
         </div>
       )}
 
@@ -1625,8 +1691,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <td className="py-2.5 text-[#6E6A63] dark:text-[#8B8F9A]">
                           {account ? account.email : 'Signed out'}
                         </td>
-                        <td className="py-2.5 text-right text-[#15803D] dark:text-[#4ADE80]">
-                          Active now
+                        <td className="py-2.5 text-right">
+                          {account ? (
+                            hasSyncedSessionToken() ? (
+                              <span className="text-[#15803D] dark:text-[#4ADE80]">
+                                Active now · Cloud synced
+                              </span>
+                            ) : (
+                              <span className="text-[#B45309] dark:text-[#FBBF24]">
+                                Local only (re-log in to sync)
+                              </span>
+                            )
+                          ) : (
+                            <span className="text-[#6E6A63] dark:text-[#8B8F9A]">Signed out</span>
+                          )}
                         </td>
                       </tr>
                     </tbody>

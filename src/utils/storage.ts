@@ -344,6 +344,10 @@ export function loadAuthToken(): string | null {
   }
 }
 
+export function hasSyncedSessionToken(): boolean {
+  return Boolean(loadAuthToken());
+}
+
 export function saveAuthToken(token: string | null): void {
   try {
     if (!token) {
@@ -1357,12 +1361,39 @@ function sortAdminUsers(list: AdminManagedUser[]): AdminManagedUser[] {
   });
 }
 
+async function probeServerSyncStatus(): Promise<{
+  reachable: boolean;
+  sync: boolean;
+  kvBound: boolean;
+}> {
+  try {
+    const res = await fetch('/api/health');
+    if (!res.ok) return { reachable: false, sync: false, kvBound: false };
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      sync?: boolean;
+      kvBound?: boolean;
+    } | null;
+    if (!data || !data.ok) return { reachable: false, sync: false, kvBound: false };
+    const sync = Boolean(data.sync);
+    const kvBound = data.kvBound !== undefined ? Boolean(data.kvBound) : sync;
+    return { reachable: true, sync, kvBound };
+  } catch {
+    return { reachable: false, sync: false, kvBound: false };
+  }
+}
+
 export async function fetchAdminUsers(): Promise<{
   synced: boolean;
   users: AdminManagedUser[];
   error?: string;
+  needsAdminReauth?: boolean;
+  kvNotBound?: boolean;
 }> {
   const token = loadAuthToken();
+  let authFailed = false;
+  let serverError: string | undefined;
+
   if (token) {
     try {
       const res = await fetch('/api/admin/users', {
@@ -1395,19 +1426,33 @@ export async function fetchAdminUsers(): Promise<{
           };
         }
         if (res.status === 401 || res.status === 403) {
-          const current = loadCurrentAccount();
-          if (isOwnerAccount(current)) {
-            const cachedLocal = sortAdminUsers(loadAccountsDb().map(toManagedUser));
-            return { synced: false, users: cachedLocal };
-          }
-          return { synced: true, users: [], error: data.error || 'Access denied.' };
+          authFailed = true;
+          serverError = data.error;
         }
       }
     } catch {
-      // Fallback to cached + local accounts DB when offline
+      // Fallback to health check & cached accounts when offline
     }
   }
+
   const localUsers = sortAdminUsers(loadAccountsDb().map(toManagedUser));
+  const current = loadCurrentAccount();
+  if (!isOwnerAccount(current)) {
+    return {
+      synced: authFailed,
+      users: [],
+      error: serverError || 'Owner account access only.',
+    };
+  }
+
+  const health = await probeServerSyncStatus();
+  if (health.reachable) {
+    if (!health.sync || !health.kvBound) {
+      return { synced: false, kvNotBound: true, users: localUsers };
+    }
+    return { synced: false, needsAdminReauth: true, users: localUsers };
+  }
+
   return { synced: false, users: localUsers };
 }
 

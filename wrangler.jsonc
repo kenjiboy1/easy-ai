@@ -4,6 +4,11 @@
   "compatibility_date": "2025-05-01",
   "compatibility_flags": ["nodejs_compat"],
   "keep_vars": true,
+  "kv_namespaces": [
+    {
+      "binding": "EASYAI_KV"
+    }
+  ],
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS"

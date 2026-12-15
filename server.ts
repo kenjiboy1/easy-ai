@@ -876,7 +876,7 @@ async function startServer() {
   app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, sync: true });
+    res.json({ ok: true, sync: true, kvBound: true });
   });
 
   app.post('/api/auth/register/request-code', async (req, res) => {

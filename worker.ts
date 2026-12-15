@@ -1008,7 +1008,7 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === '/api/health') {
-      return Response.json({ ok: true, sync: Boolean(env.EASYAI_KV) });
+      return Response.json({ ok: true, sync: Boolean(env.EASYAI_KV), kvBound: Boolean(env.EASYAI_KV) });
     }
 
     if (url.pathname.startsWith('/api/auth/')) {

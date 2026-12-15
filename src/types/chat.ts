@@ -35,6 +35,7 @@ export interface AdminManagedUser {
   usage: UsageStats;
   callMeName: string;
   updatedAt?: number;
+  isLocalOnly?: boolean;
 }
 
 export interface Attachment {

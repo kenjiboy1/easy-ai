@@ -841,6 +841,36 @@ async function sendSignupVerificationEmail(
   await deliverEmail(toEmail, userName, subject, text, html);
 }
 
+async function sendAccountVerifiedEmail(
+  toEmail: string,
+  userName: string,
+  appUrl: string
+): Promise<void> {
+  const cleanName = userName || 'there';
+  const safeName = escapeHtml(cleanName);
+  const safeAppUrl = escapeHtml(appUrl);
+  const subject = 'Your EasyAI account has been verified';
+  const text = `Hi ${cleanName},\n\nYour EasyAI account (${toEmail}) has been verified and is now ready to use.\n\nOpen EasyAI: ${appUrl}\n\nThank you for joining EasyAI!`;
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; color: #1A1917; background: #FAF9F5; border-radius: 12px;">
+      <h2 style="margin: 0 0 12px; font-size: 20px;">Account verified</h2>
+      <p style="margin: 0 0 16px; font-size: 14px; line-height: 1.5; color: #4A4741;">
+        Hi ${safeName}, your email has been verified and your EasyAI account is now active.
+      </p>
+      <p style="margin: 0 0 20px;">
+        <a href="${safeAppUrl}" style="display: inline-block; padding: 11px 20px; border-radius: 10px; background: #10B981; color: #FFFFFF; text-decoration: none; font-size: 14px; font-weight: 600;">
+          Open EasyAI
+        </a>
+      </p>
+      <p style="margin: 0; font-size: 12px; color: #8E887E;">
+        Verified email: ${escapeHtml(toEmail)}
+      </p>
+    </div>
+  `.trim();
+
+  await deliverEmail(toEmail, cleanName, subject, text, html);
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
@@ -944,7 +974,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth/register/verify-code', (req, res) => {
+  app.post('/api/auth/register/verify-code', async (req, res) => {
     const body = (req.body || {}) as {
       challengeToken?: string;
       code?: string;
@@ -1031,6 +1061,13 @@ async function startServer() {
     };
     store[parsed.email] = acc;
     writeAccountsStore(store);
+    if (isEmailDeliveryConfigured()) {
+      try {
+        await sendAccountVerifiedEmail(parsed.email, parsed.name, resolveTrustedOrigin(req));
+      } catch (err) {
+        console.error('Failed to send account verified confirmation email:', err);
+      }
+    }
     res.json({ synced: true, token: signSessionToken(parsed.email), recoveryKey, ...stripPassword(acc) });
   });
 

@@ -565,6 +565,11 @@ const UserBaseRow: React.FC<UserBaseRowProps> = ({ entry, onSave }) => {
               >
                 {roleBadgeText}
               </span>
+              {entry.isLocalOnly && (
+                <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded-md border border-[#F59E0B]/30 bg-[#F59E0B]/10 text-[#B45309] dark:text-[#FBBF24]">
+                  Offline
+                </span>
+              )}
             </div>
             <p className="text-xs text-[#6E6A63] dark:text-[#8B8F9A] truncate">
               {entry.account.email}
@@ -851,7 +856,11 @@ const UserBasePanel: React.FC<UserBasePanelProps> = ({ currentAccount, onAdminSe
       return { ok: false, error: res.error || 'Failed to update user.' };
     }
     setUsers((prev) =>
-      prev.map((row) => (row.account.email === res.user!.account.email ? res.user! : row))
+      prev.map((row) =>
+        row.account.email === res.user!.account.email
+          ? { ...res.user!, isLocalOnly: !res.synced && row.isLocalOnly }
+          : row
+      )
     );
     if (currentAccount && res.user.account.email === currentAccount.email) {
       onAdminSelfUpdated?.({ account: res.user.account, usage: res.user.usage });
@@ -884,7 +893,7 @@ const UserBasePanel: React.FC<UserBasePanelProps> = ({ currentAccount, onAdminSe
 
       {!synced && !loading && (
         <div className="px-3.5 py-2.5 rounded-xl border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#1A1917]/[0.03] dark:bg-white/[0.03] text-xs text-[#6E6A63] dark:text-[#8B8F9A]">
-          Showing local browser accounts. Bind <code>EASYAI_KV</code> in Cloudflare Settings &gt; Bindings to manage users live across website &amp; desktop app.
+          Offline / local mode — showing all cached &amp; local accounts on this device. Changes are saved locally.
         </div>
       )}
 

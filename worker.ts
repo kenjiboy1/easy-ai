@@ -865,6 +865,37 @@ async function sendSignupVerificationEmail(
   await deliverEmail(env, toEmail, userName, subject, text, html);
 }
 
+async function sendAccountVerifiedEmail(
+  env: Env,
+  toEmail: string,
+  userName: string,
+  appUrl: string
+): Promise<void> {
+  const cleanName = userName || 'there';
+  const safeName = escapeHtml(cleanName);
+  const safeAppUrl = escapeHtml(appUrl);
+  const subject = 'Your EasyAI account has been verified';
+  const text = `Hi ${cleanName},\n\nYour EasyAI account (${toEmail}) has been verified and is now ready to use.\n\nOpen EasyAI: ${appUrl}\n\nThank you for joining EasyAI!`;
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; color: #1A1917; background: #FAF9F5; border-radius: 12px;">
+      <h2 style="margin: 0 0 12px; font-size: 20px;">Account verified</h2>
+      <p style="margin: 0 0 16px; font-size: 14px; line-height: 1.5; color: #4A4741;">
+        Hi ${safeName}, your email has been verified and your EasyAI account is now active.
+      </p>
+      <p style="margin: 0 0 20px;">
+        <a href="${safeAppUrl}" style="display: inline-block; padding: 11px 20px; border-radius: 10px; background: #10B981; color: #FFFFFF; text-decoration: none; font-size: 14px; font-weight: 600;">
+          Open EasyAI
+        </a>
+      </p>
+      <p style="margin: 0; font-size: 12px; color: #8E887E;">
+        Verified email: ${escapeHtml(toEmail)}
+      </p>
+    </div>
+  `.trim();
+
+  await deliverEmail(env, toEmail, cleanName, subject, text, html);
+}
+
 async function ensureAdminInKv(kv: KvNamespaceLike): Promise<StoredSyncAccount> {
   const raw = await kv.get(`acc:${OWNER_EMAIL}`);
   if (raw) {
@@ -1481,6 +1512,18 @@ export default {
           }
 
           if (!kv) {
+            if (isEmailDeliveryConfigured(env)) {
+              try {
+                await sendAccountVerifiedEmail(
+                  env,
+                  parsed.email,
+                  parsed.name,
+                  resolveTrustedOrigin(url, env)
+                );
+              } catch (err) {
+                console.error('Failed to send account verified confirmation email:', err);
+              }
+            }
             return Response.json({
               synced: true,
               localOnly: true,
@@ -1517,6 +1560,18 @@ export default {
           };
           await kv.put(`acc:${parsed.email}`, JSON.stringify(acc));
           await recordAccountInIndex(kv, parsed.email);
+          if (isEmailDeliveryConfigured(env)) {
+            try {
+              await sendAccountVerifiedEmail(
+                env,
+                parsed.email,
+                parsed.name,
+                resolveTrustedOrigin(url, env)
+              );
+            } catch (err) {
+              console.error('Failed to send account verified confirmation email:', err);
+            }
+          }
           const token = await signSessionToken(parsed.email, authSecret);
           return Response.json({ synced: true, token, recoveryKey, ...stripPassword(acc) });
         } catch {

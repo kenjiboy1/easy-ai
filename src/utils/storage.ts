@@ -1349,6 +1349,14 @@ function toManagedUser(entry: StoredCredentialAccount): AdminManagedUser {
   };
 }
 
+function sortAdminUsers(list: AdminManagedUser[]): AdminManagedUser[] {
+  return [...list].sort((a, b) => {
+    if (a.account.email === OWNER_EMAIL) return -1;
+    if (b.account.email === OWNER_EMAIL) return 1;
+    return (b.account.createdAt || 0) - (a.account.createdAt || 0);
+  });
+}
+
 export async function fetchAdminUsers(): Promise<{
   synced: boolean;
   users: AdminManagedUser[];
@@ -1366,17 +1374,40 @@ export async function fetchAdminUsers(): Promise<{
         error?: string;
       };
       if (data.synced) {
-        if (!res.ok) {
+        if (res.ok) {
+          const remoteUsers = Array.isArray(data.users) ? data.users : [];
+          const remoteEmails = new Set<string>();
+          for (const entry of remoteUsers) {
+            if (entry?.account?.email) {
+              remoteEmails.add(entry.account.email.toLowerCase());
+              upsertAccountInDb(entry.account, {
+                usage: entry.usage,
+                callMeName: entry.callMeName,
+              });
+            }
+          }
+          const extraLocalUsers = loadAccountsDb()
+            .filter((entry) => !remoteEmails.has(entry.email.toLowerCase()))
+            .map((entry) => ({ ...toManagedUser(entry), isLocalOnly: true }));
+          return {
+            synced: true,
+            users: sortAdminUsers([...remoteUsers, ...extraLocalUsers]),
+          };
+        }
+        if (res.status === 401 || res.status === 403) {
+          const current = loadCurrentAccount();
+          if (isOwnerAccount(current)) {
+            const cachedLocal = sortAdminUsers(loadAccountsDb().map(toManagedUser));
+            return { synced: false, users: cachedLocal };
+          }
           return { synced: true, users: [], error: data.error || 'Access denied.' };
         }
-        const users = Array.isArray(data.users) ? data.users : [];
-        return { synced: true, users };
       }
     } catch {
-      // Fallback to local accounts DB
+      // Fallback to cached + local accounts DB when offline
     }
   }
-  const localUsers = loadAccountsDb().map(toManagedUser);
+  const localUsers = sortAdminUsers(loadAccountsDb().map(toManagedUser));
   return { synced: false, users: localUsers };
 }
 
@@ -1413,23 +1444,25 @@ export async function updateAdminUser(payload: {
         error?: string;
       };
       if (data.synced) {
-        if (!res.ok || !data.user) {
+        if (res.ok && data.user) {
+          upsertAccountInDb(data.user.account, {
+            passwordHash:
+              payload.newPassword && payload.newPassword.length >= 4
+                ? simpleHash(payload.newPassword)
+                : undefined,
+            usage: data.user.usage,
+            callMeName: data.user.callMeName,
+          });
+          const current = loadCurrentAccount();
+          if (current && current.email === data.user.account.email) {
+            saveCurrentAccount(data.user.account);
+            saveUsage(data.user.usage);
+          }
+          return { ok: true, synced: true, user: data.user };
+        }
+        if (res.status !== 404 && res.status !== 401 && res.status !== 403) {
           return { ok: false, synced: true, error: data.error || 'Failed to update user.' };
         }
-        upsertAccountInDb(data.user.account, {
-          passwordHash:
-            payload.newPassword && payload.newPassword.length >= 4
-              ? simpleHash(payload.newPassword)
-              : undefined,
-          usage: data.user.usage,
-          callMeName: data.user.callMeName,
-        });
-        const current = loadCurrentAccount();
-        if (current && current.email === data.user.account.email) {
-          saveCurrentAccount(data.user.account);
-          saveUsage(data.user.usage);
-        }
-        return { ok: true, synced: true, user: data.user };
       }
     } catch {
       // Fallback to local DB when offline

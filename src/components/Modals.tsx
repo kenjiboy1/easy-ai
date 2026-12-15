@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Bell,
   Briefcase,
@@ -8,22 +8,29 @@ import {
   CreditCard,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileText,
   FolderPlus,
   Heart,
+  KeyRound,
   Laptop,
+  Mail,
   MessageSquarePlus,
   MonitorSmartphone,
   Palette,
   Plug,
+  RefreshCw,
   Search,
   Shield,
   Sparkles,
   Trash2,
   User,
+  Users,
   X,
 } from 'lucide-react';
 import {
+  AdminManagedUser,
   ArtifactItem,
   Conversation,
   ModelPresetId,
@@ -33,13 +40,28 @@ import {
   UsageStats,
   UserAccount,
   UserPreferences,
+  UserRole,
   WritingStyleId,
 } from '../types/chat';
 import {
+  changePasswordWithSync,
+  confirmPasswordResetWithSync,
   DISCORD_SERVER_URL,
+  fetchAdminUsers,
+  getAccountTokenLimit,
+  getRoleLabel,
+  getSavedLocalAccounts,
+  isOwnerAccount,
+  loadRecoveryKeyForEmail,
   loginAccountWithSync,
+  OWNER_EMAIL,
   PLAN_CATALOG,
   registerAccountWithSync,
+  requestPasswordResetEmail,
+  ROLE_LABELS,
+  rotateRecoveryKeyWithSync,
+  updateAdminUser,
+  verifyPasswordResetTokenWithSync,
 } from '../utils/storage';
 import { MODEL_PRESETS, WRITING_STYLES } from './Composer';
 import { EasyMark } from './EasyMark';
@@ -344,6 +366,462 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
   );
 };
 
+interface UserBaseRowProps {
+  entry: AdminManagedUser;
+  onSave: (
+    email: string,
+    patch: {
+      role: UserRole;
+      plan: SubscriptionPlanId;
+      billingCycle: 'monthly' | 'annual';
+      customTokenLimit: number | null;
+      totalTokens: number;
+      newPassword?: string;
+    }
+  ) => Promise<{ ok: boolean; error?: string }>;
+}
+
+const UserBaseRow: React.FC<UserBaseRowProps> = ({ entry, onSave }) => {
+  const isOwner = entry.account.email === OWNER_EMAIL || entry.account.id === 'usr_admin';
+  const [role, setRole] = useState<UserRole>(entry.account.role || 'user');
+  const [plan, setPlan] = useState<SubscriptionPlanId>(entry.account.plan || 'free');
+  const [billingCycle, setBillingCycle] = useState<'monthly' | 'annual'>(
+    entry.account.billingCycle || 'monthly'
+  );
+  const [limitInput, setLimitInput] = useState<string>(
+    typeof entry.account.customTokenLimit === 'number'
+      ? String(entry.account.customTokenLimit)
+      : ''
+  );
+  const [usedInput, setUsedInput] = useState<string>(String(entry.usage.totalTokens || 0));
+  const [newPasswordInput, setNewPasswordInput] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
+  const [rowError, setRowError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setRole(entry.account.role || 'user');
+    setPlan(entry.account.plan || 'free');
+    setBillingCycle(entry.account.billingCycle || 'monthly');
+    setLimitInput(
+      typeof entry.account.customTokenLimit === 'number'
+        ? String(entry.account.customTokenLimit)
+        : ''
+    );
+    setUsedInput(String(entry.usage.totalTokens || 0));
+    setNewPasswordInput('');
+  }, [entry]);
+
+  const parsedLimit: number | null =
+    limitInput.trim() === ''
+      ? null
+      : Math.max(0, Math.floor(Number(limitInput) || 0));
+  const parsedUsed = Math.max(0, Math.floor(Number(usedInput) || 0));
+  const effectiveLimit =
+    parsedLimit !== null ? parsedLimit : PLAN_CATALOG[plan].monthlyTokenLimit;
+  const remaining = Math.max(0, effectiveLimit - parsedUsed);
+
+  const storedLimit =
+    typeof entry.account.customTokenLimit === 'number'
+      ? entry.account.customTokenLimit
+      : null;
+
+  const isDirty =
+    role !== (entry.account.role || 'user') ||
+    plan !== (entry.account.plan || 'free') ||
+    billingCycle !== (entry.account.billingCycle || 'monthly') ||
+    parsedLimit !== storedLimit ||
+    parsedUsed !== (entry.usage.totalTokens || 0) ||
+    newPasswordInput.length > 0;
+
+  const handleSave = async () => {
+    if (saving) return;
+    if (newPasswordInput.length > 0 && newPasswordInput.length < 4) {
+      setRowError('New password must be at least 4 characters.');
+      return;
+    }
+    setSaving(true);
+    setRowError(null);
+    setSavedNotice(false);
+    try {
+      const res = await onSave(entry.account.email, {
+        role: isOwner ? 'admin' : role,
+        plan,
+        billingCycle,
+        customTokenLimit: parsedLimit,
+        totalTokens: parsedUsed,
+        newPassword: newPasswordInput.length >= 4 ? newPasswordInput : undefined,
+      });
+      if (!res.ok) {
+        setRowError(res.error || 'Could not save changes.');
+      } else {
+        setNewPasswordInput('');
+        setSavedNotice(true);
+        window.setTimeout(() => setSavedNotice(false), 1800);
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const roleBadgeText = isOwner ? 'Owner · Admin' : ROLE_LABELS[role] || 'User';
+
+  return (
+    <div className="p-4 rounded-xl border border-[#1A1917]/10 dark:border-[#FFFFFF]/10 bg-white dark:bg-[#202229] space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-9 h-9 rounded-full bg-gradient-to-br from-[#2563EB] to-[#06B6D4] text-white flex items-center justify-center text-xs font-semibold shrink-0">
+            {(entry.account.name?.[0] || entry.account.email[0] || 'U').toUpperCase()}
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <p className="text-sm font-semibold text-[#1A1917] dark:text-[#F4F3EF] truncate">
+                {entry.account.name || 'Unnamed user'}
+              </p>
+              <span
+                className={`text-[11px] font-medium px-2 py-0.5 rounded-md border ${
+                  role === 'admin' || role === 'co_founder'
+                    ? 'border-[#2563EB]/30 bg-[#2563EB]/10 text-[#2563EB] dark:text-[#38BDF8]'
+                    : role === 'support'
+                      ? 'border-[#10B981]/30 bg-[#10B981]/10 text-[#059669] dark:text-[#34D399]'
+                      : 'border-[#1A1917]/12 dark:border-[#FFFFFF]/12 text-[#6E6A63] dark:text-[#9CA3AF]'
+                }`}
+              >
+                {roleBadgeText}
+              </span>
+            </div>
+            <p className="text-xs text-[#6E6A63] dark:text-[#8B8F9A] truncate">
+              {entry.account.email}
+            </p>
+          </div>
+        </div>
+
+        <div className="text-right text-xs font-mono-tabular text-[#6E6A63] dark:text-[#8B8F9A]">
+          <p>
+            Remaining:{' '}
+            <span className="font-semibold text-[#1A1917] dark:text-[#F4F3EF]">
+              {remaining.toLocaleString()}
+            </span>
+          </p>
+          <p className="text-[11px]">
+            {parsedUsed.toLocaleString()} / {effectiveLimit.toLocaleString()} tokens
+          </p>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-[#1A1917]/8 dark:border-[#FFFFFF]/8">
+        <div>
+          <label className="block text-[11px] font-medium text-[#6E6A63] dark:text-[#8B8F9A] mb-1">
+            Role
+          </label>
+          <select
+            value={isOwner ? 'admin' : role}
+            disabled={isOwner}
+            onChange={(e) => setRole(e.target.value as UserRole)}
+            className="w-full px-3 py-1.5 rounded-lg border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#FAF9F5] dark:bg-[#17191F] text-xs text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB] disabled:opacity-60 cursor-pointer"
+          >
+            <option value="user">User</option>
+            <option value="support">Support</option>
+            <option value="admin">Admin</option>
+            <option value="co_founder">Co-Founder</option>
+          </select>
+        </div>
+
+        <div>
+          <label className="block text-[11px] font-medium text-[#6E6A63] dark:text-[#8B8F9A] mb-1">
+            Subscription
+          </label>
+          <div className="flex items-center gap-1.5">
+            <select
+              value={plan}
+              onChange={(e) => setPlan(e.target.value as SubscriptionPlanId)}
+              className="flex-1 min-w-0 px-3 py-1.5 rounded-lg border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#FAF9F5] dark:bg-[#17191F] text-xs text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB] cursor-pointer"
+            >
+              <option value="free">EasyAI Free (100k)</option>
+              <option value="pro">EasyAI Pro (2M)</option>
+              <option value="max">EasyAI Max (10M)</option>
+            </select>
+            <select
+              value={billingCycle}
+              onChange={(e) => setBillingCycle(e.target.value as 'monthly' | 'annual')}
+              aria-label="Billing cycle"
+              className="px-2.5 py-1.5 rounded-lg border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#FAF9F5] dark:bg-[#17191F] text-xs text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none cursor-pointer"
+            >
+              <option value="monthly">Monthly</option>
+              <option value="annual">Annual</option>
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <div className="flex items-center justify-between mb-1">
+            <label className="text-[11px] font-medium text-[#6E6A63] dark:text-[#8B8F9A]">
+              Token allowance (empty = plan default)
+            </label>
+            {limitInput !== '' && (
+              <button
+                type="button"
+                onClick={() => setLimitInput('')}
+                className="text-[11px] text-[#2563EB] dark:text-[#38BDF8] hover:underline cursor-pointer"
+              >
+                Use default
+              </button>
+            )}
+          </div>
+          <input
+            type="number"
+            min={0}
+            step={1000}
+            value={limitInput}
+            onChange={(e) => setLimitInput(e.target.value)}
+            placeholder={`Plan default (${PLAN_CATALOG[plan].monthlyTokenLimit.toLocaleString()})`}
+            className="w-full px-3 py-1.5 rounded-lg border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#FAF9F5] dark:bg-[#17191F] text-xs font-mono-tabular text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
+          />
+          <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+            {[
+              { label: 'Default', val: '' },
+              { label: '100k', val: '100000' },
+              { label: '500k', val: '500000' },
+              { label: '2M', val: '2000000' },
+              { label: '10M', val: '10000000' },
+            ].map((preset) => (
+              <button
+                key={preset.label}
+                type="button"
+                onClick={() => setLimitInput(preset.val)}
+                className="px-2 py-0.5 rounded border border-[#1A1917]/10 dark:border-[#FFFFFF]/10 text-[10.5px] font-mono-tabular text-[#6E6A63] dark:text-[#9CA3AF] hover:text-[#1A1917] dark:hover:text-[#F4F3EF] hover:bg-[#1A1917]/5 dark:hover:bg-[#FFFFFF]/8 cursor-pointer"
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div>
+          <div className="flex items-center justify-between mb-1">
+            <label className="text-[11px] font-medium text-[#6E6A63] dark:text-[#8B8F9A]">
+              Tokens used
+            </label>
+            <button
+              type="button"
+              onClick={() => setUsedInput('0')}
+              className="text-[11px] text-[#2563EB] dark:text-[#38BDF8] hover:underline cursor-pointer"
+            >
+              Reset to 0
+            </button>
+          </div>
+          <input
+            type="number"
+            min={0}
+            step={100}
+            value={usedInput}
+            onChange={(e) => setUsedInput(e.target.value)}
+            className="w-full px-3 py-1.5 rounded-lg border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#FAF9F5] dark:bg-[#17191F] text-xs font-mono-tabular text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
+          />
+        </div>
+
+        <div className="sm:col-span-2">
+          <label className="block text-[11px] font-medium text-[#6E6A63] dark:text-[#8B8F9A] mb-1">
+            Reset user password (optional)
+          </label>
+          <div className="relative flex items-center">
+            <input
+              type={showNewPassword ? 'text' : 'password'}
+              value={newPasswordInput}
+              onChange={(e) => {
+                setNewPasswordInput(e.target.value);
+                if (rowError) setRowError(null);
+              }}
+              placeholder="Leave blank to keep current password (min 4 chars)"
+              className="w-full pl-3 pr-9 py-1.5 rounded-lg border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#FAF9F5] dark:bg-[#17191F] text-xs text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
+            />
+            <button
+              type="button"
+              onClick={() => setShowNewPassword((v) => !v)}
+              aria-label={showNewPassword ? 'Hide password' : 'Show password'}
+              className="absolute right-2.5 text-[#6E6A63] dark:text-[#8B8F9A] hover:text-[#1A1917] dark:hover:text-[#F4F3EF] cursor-pointer"
+            >
+              {showNewPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#1A1917]/8 dark:border-[#FFFFFF]/8">
+        <div className="text-xs">
+          {rowError ? (
+            <span className="text-[#DC2626] dark:text-[#FCA5A5]">{rowError}</span>
+          ) : savedNotice ? (
+            <span className="inline-flex items-center gap-1 text-[#15803D] dark:text-[#4ADE80]">
+              <Check className="w-3.5 h-3.5" />
+              Saved & synced
+            </span>
+          ) : (
+            <span className="text-[11px] text-[#8E887E] dark:text-[#6B707B]">
+              {entry.usage.messagesCount.toLocaleString()} responses recorded
+            </span>
+          )}
+        </div>
+
+        <button
+          type="button"
+          disabled={!isDirty || saving}
+          onClick={() => void handleSave()}
+          className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+            isDirty
+              ? 'bg-[#2563EB] hover:bg-[#1D4ED8] text-white cursor-pointer'
+              : 'bg-[#1A1917]/6 dark:bg-[#FFFFFF]/8 text-[#8E887E] dark:text-[#6B707B] cursor-default'
+          }`}
+        >
+          {saving ? 'Saving…' : 'Save changes'}
+        </button>
+      </div>
+    </div>
+  );
+};
+
+interface UserBasePanelProps {
+  currentAccount: UserAccount | null;
+  onAdminSelfUpdated?: (payload: { account: UserAccount; usage: UsageStats }) => void;
+}
+
+const UserBasePanel: React.FC<UserBasePanelProps> = ({ currentAccount, onAdminSelfUpdated }) => {
+  const [users, setUsers] = useState<AdminManagedUser[]>([]);
+  const [synced, setSynced] = useState(true);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [search, setSearch] = useState('');
+
+  const loadUsers = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetchAdminUsers();
+      setSynced(res.synced);
+      if (res.error) {
+        setError(res.error);
+        setUsers([]);
+      } else {
+        setUsers(res.users);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadUsers();
+  }, [loadUsers]);
+
+  const filteredUsers = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return users;
+    return users.filter((u) => {
+      const roleText = (ROLE_LABELS[u.account.role || 'user'] || 'User').toLowerCase();
+      return (
+        u.account.name.toLowerCase().includes(q) ||
+        u.account.email.toLowerCase().includes(q) ||
+        roleText.includes(q) ||
+        u.account.plan.toLowerCase().includes(q)
+      );
+    });
+  }, [users, search]);
+
+  const handleSaveUser = async (
+    email: string,
+    patch: {
+      role: UserRole;
+      plan: SubscriptionPlanId;
+      billingCycle: 'monthly' | 'annual';
+      customTokenLimit: number | null;
+      totalTokens: number;
+      newPassword?: string;
+    }
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const res = await updateAdminUser({ email, ...patch });
+    if (!res.ok || !res.user) {
+      return { ok: false, error: res.error || 'Failed to update user.' };
+    }
+    setUsers((prev) =>
+      prev.map((row) => (row.account.email === res.user!.account.email ? res.user! : row))
+    );
+    if (currentAccount && res.user.account.email === currentAccount.email) {
+      onAdminSelfUpdated?.({ account: res.user.account, usage: res.user.usage });
+    }
+    return { ok: true };
+  };
+
+  return (
+    <div className="max-w-2xl space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 className="text-base font-semibold text-[#1A1917] dark:text-[#F4F3EF]">
+            User Base
+          </h3>
+          <p className="text-xs text-[#6E6A63] dark:text-[#8B8F9A] mt-0.5">
+            Manage user roles (Admin, Support, Co-Founder), subscriptions, and token allowances
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => void loadUsers()}
+          disabled={loading}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-[#1A1917]/15 dark:border-[#FFFFFF]/15 bg-white dark:bg-[#23252C] text-[#1A1917] dark:text-[#F4F3EF] hover:bg-[#1A1917]/5 dark:hover:bg-[#FFFFFF]/8 cursor-pointer disabled:opacity-60"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <span>Refresh</span>
+        </button>
+      </div>
+
+      {!synced && !loading && (
+        <div className="px-3.5 py-2.5 rounded-xl border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#1A1917]/[0.03] dark:bg-white/[0.03] text-xs text-[#6E6A63] dark:text-[#8B8F9A]">
+          Showing local browser accounts. Bind <code>EASYAI_KV</code> in Cloudflare Settings &gt; Bindings to manage users live across website &amp; desktop app.
+        </div>
+      )}
+
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="relative flex-1">
+          <Search className="w-3.5 h-3.5 text-[#8E887E] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Filter by name, email, role, or plan…"
+            className="w-full pl-8 pr-3 py-2 rounded-xl border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-white dark:bg-[#23252C] text-xs text-[#1A1917] dark:text-[#F4F3EF] placeholder:text-[#8E887E] focus:outline-none focus:border-[#2563EB]"
+          />
+        </div>
+        <span className="text-xs font-mono-tabular text-[#6E6A63] dark:text-[#8B8F9A] shrink-0">
+          {filteredUsers.length} {filteredUsers.length === 1 ? 'account' : 'accounts'}
+        </span>
+      </div>
+
+      {error && (
+        <div className="px-3.5 py-2.5 rounded-xl border border-[#DC2626]/30 bg-[#DC2626]/10 text-xs text-[#DC2626] dark:text-[#FCA5A5]">
+          {error}
+        </div>
+      )}
+
+      {loading && users.length === 0 ? (
+        <div className="py-12 text-center text-xs text-[#6E6A63] dark:text-[#8B8F9A]">
+          Loading accounts…
+        </div>
+      ) : filteredUsers.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-[#1A1917]/15 dark:border-[#FFFFFF]/15 p-8 text-center text-xs text-[#6E6A63] dark:text-[#8B8F9A]">
+          No matching accounts found.
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {filteredUsers.map((entry) => (
+            <UserBaseRow key={entry.account.email} entry={entry} onSave={handleSaveUser} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
 interface SettingsModalProps {
   initialTab: SettingsTabId;
   preferences: UserPreferences;
@@ -353,6 +831,7 @@ interface SettingsModalProps {
   onUpdatePreferences: (updater: (prev: UserPreferences) => UserPreferences) => void;
   onUpdateAccountName: (name: string) => void;
   onSelectPlan: (plan: SubscriptionPlanId, billingCycle: 'monthly' | 'annual') => void;
+  onAdminSelfUpdated?: (payload: { account: UserAccount; usage: UsageStats }) => void;
   onResetUsage: () => void;
   onClearAllChats: () => void;
   onLogout: () => void;
@@ -366,9 +845,11 @@ const SETTINGS_NAV: Array<{
   icon: React.ComponentType<{ className?: string }>;
   group: number;
   keywords: string;
+  ownerOnly?: boolean;
 }> = [
   { id: 'account', label: 'Account', icon: User, group: 0, keywords: 'profile name photo organization two-step security sessions' },
   { id: 'billing', label: 'Billing', icon: CreditCard, group: 0, keywords: 'subscription plan upgrade pro max tokens usage quota' },
+  { id: 'user-base', label: 'User base', icon: Users, group: 0, keywords: 'users accounts roles admin support co founder tokens subscription', ownerOnly: true },
   { id: 'appearance', label: 'Appearance', icon: Palette, group: 1, keywords: 'theme light dark language style' },
   { id: 'your-easyai', label: 'Your EasyAI', icon: Sparkles, group: 1, keywords: 'custom instructions prompt model preset default' },
   { id: 'capabilities', label: 'Capabilities', icon: Briefcase, group: 1, keywords: 'artifacts web search thinking sandbox' },
@@ -389,13 +870,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onUpdatePreferences,
   onUpdateAccountName,
   onSelectPlan,
+  onAdminSelfUpdated,
   onResetUsage,
   onClearAllChats,
   onLogout,
   onOpenAuth,
   onClose,
 }) => {
-  const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab);
+  const canViewUserBase = isOwnerAccount(account);
+  const [activeTab, setActiveTab] = useState<SettingsTabId>(
+    initialTab === 'user-base' && !canViewUserBase ? 'account' : initialTab
+  );
   const [navSearch, setNavSearch] = useState('');
   const [copiedOrg, setCopiedOrg] = useState(false);
   const desktopExeStatus = useDesktopExeStatus();
@@ -403,23 +888,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     account?.billingCycle ?? 'monthly'
   );
   const [confirmClear, setConfirmClear] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [passwordStatus, setPasswordStatus] = useState<{ type: 'ok' | 'err'; text: string } | null>(
+    null
+  );
+  const [changingPassword, setChangingPassword] = useState(false);
+  const [recoveryKey, setRecoveryKey] = useState<string | null>(() =>
+    account ? loadRecoveryKeyForEmail(account.email) : null
+  );
+  const [showRecoveryKey, setShowRecoveryKey] = useState(false);
+  const [copiedRecoveryKey, setCopiedRecoveryKey] = useState(false);
+  const [rotatingRecoveryKey, setRotatingRecoveryKey] = useState(false);
+
+  useEffect(() => {
+    setRecoveryKey(account ? loadRecoveryKeyForEmail(account.email) : null);
+  }, [account]);
 
   const currentPlanId: SubscriptionPlanId = account?.plan ?? 'free';
   const currentPlan = PLAN_CATALOG[currentPlanId];
-  const usagePct = Math.min(
-    100,
-    Math.round((usage.totalTokens / currentPlan.monthlyTokenLimit) * 100)
-  );
-  const remainingTokens = Math.max(0, currentPlan.monthlyTokenLimit - usage.totalTokens);
+  const effectiveTokenLimit = getAccountTokenLimit(account);
+  const roleLabel = getRoleLabel(account?.role);
+  const usagePct =
+    effectiveTokenLimit > 0
+      ? Math.min(100, Math.round((usage.totalTokens / effectiveTokenLimit) * 100))
+      : usage.totalTokens > 0
+        ? 100
+        : 0;
+  const remainingTokens = Math.max(0, effectiveTokenLimit - usage.totalTokens);
 
   const filteredNav = useMemo(() => {
+    const allowed = SETTINGS_NAV.filter((item) => !item.ownerOnly || canViewUserBase);
     const q = navSearch.trim().toLowerCase();
-    if (!q) return SETTINGS_NAV;
-    return SETTINGS_NAV.filter(
+    if (!q) return allowed;
+    return allowed.filter(
       (item) =>
         item.label.toLowerCase().includes(q) || item.keywords.toLowerCase().includes(q)
     );
-  }, [navSearch]);
+  }, [navSearch, canViewUserBase]);
 
   const convTokenBreakdown = useMemo(
     () =>
@@ -445,6 +952,57 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setTimeout(() => setCopiedOrg(false), 1600);
     } catch {
       // Ignore
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!account || changingPassword) return;
+    setPasswordStatus(null);
+    if (newPassword.length < 4) {
+      setPasswordStatus({ type: 'err', text: 'New password must be at least 4 characters.' });
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setPasswordStatus({ type: 'err', text: 'New passwords do not match.' });
+      return;
+    }
+    setChangingPassword(true);
+    try {
+      const res = await changePasswordWithSync(account.email, currentPassword, newPassword);
+      if (!res.ok) {
+        setPasswordStatus({ type: 'err', text: res.error || 'Could not update password.' });
+      } else {
+        setCurrentPassword('');
+        setNewPassword('');
+        setConfirmNewPassword('');
+        setRecoveryKey(loadRecoveryKeyForEmail(account.email));
+        setPasswordStatus({ type: 'ok', text: 'Password updated across your account.' });
+      }
+    } finally {
+      setChangingPassword(false);
+    }
+  };
+
+  const handleCopyRecoveryKey = async () => {
+    if (!recoveryKey) return;
+    try {
+      await navigator.clipboard.writeText(recoveryKey);
+      setCopiedRecoveryKey(true);
+      window.setTimeout(() => setCopiedRecoveryKey(false), 1600);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleRotateRecoveryKey = async () => {
+    if (!account || rotatingRecoveryKey) return;
+    setRotatingRecoveryKey(true);
+    try {
+      const next = await rotateRecoveryKeyWithSync(account.email);
+      if (next) setRecoveryKey(next);
+    } finally {
+      setRotatingRecoveryKey(false);
     }
   };
 
@@ -685,6 +1243,144 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
 
+                {account && (
+                  <div className="pt-2 border-t border-[#1A1917]/8 dark:border-[#FFFFFF]/8 space-y-5">
+                    <div>
+                      <h3 className="text-base font-semibold text-[#1A1917] dark:text-[#F4F3EF] mb-1">
+                        Password &amp; recovery
+                      </h3>
+                      <p className="text-xs text-[#6E6A63] dark:text-[#8B8F9A] mb-4">
+                        Update your password or view your recovery key to get back into your account after logging out.
+                      </p>
+
+                      <form onSubmit={(e) => void handleChangePassword(e)} className="space-y-3 p-4 rounded-xl border border-[#1A1917]/10 dark:border-[#FFFFFF]/10 bg-white dark:bg-[#202229]">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                          <div>
+                            <label className="block text-[11px] font-medium text-[#6E6A63] dark:text-[#8B8F9A] mb-1">
+                              Current password
+                            </label>
+                            <input
+                              type="password"
+                              required
+                              value={currentPassword}
+                              onChange={(e) => {
+                                setCurrentPassword(e.target.value);
+                                if (passwordStatus) setPasswordStatus(null);
+                              }}
+                              placeholder="••••••••"
+                              className="w-full px-3 py-1.5 rounded-lg border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#FAF9F5] dark:bg-[#17191F] text-xs text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-[#6E6A63] dark:text-[#8B8F9A] mb-1">
+                              New password
+                            </label>
+                            <input
+                              type="password"
+                              required
+                              minLength={4}
+                              value={newPassword}
+                              onChange={(e) => {
+                                setNewPassword(e.target.value);
+                                if (passwordStatus) setPasswordStatus(null);
+                              }}
+                              placeholder="Min 4 characters"
+                              className="w-full px-3 py-1.5 rounded-lg border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#FAF9F5] dark:bg-[#17191F] text-xs text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-[#6E6A63] dark:text-[#8B8F9A] mb-1">
+                              Confirm password
+                            </label>
+                            <input
+                              type="password"
+                              required
+                              minLength={4}
+                              value={confirmNewPassword}
+                              onChange={(e) => {
+                                setConfirmNewPassword(e.target.value);
+                                if (passwordStatus) setPasswordStatus(null);
+                              }}
+                              placeholder="Repeat password"
+                              className="w-full px-3 py-1.5 rounded-lg border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#FAF9F5] dark:bg-[#17191F] text-xs text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <div className="text-xs">
+                            {passwordStatus && (
+                              <span
+                                className={
+                                  passwordStatus.type === 'ok'
+                                    ? 'text-[#15803D] dark:text-[#4ADE80]'
+                                    : 'text-[#DC2626] dark:text-[#FCA5A5]'
+                                }
+                              >
+                                {passwordStatus.text}
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="submit"
+                            disabled={changingPassword}
+                            className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-[#2563EB] hover:bg-[#1D4ED8] text-white transition-colors cursor-pointer disabled:opacity-60"
+                          >
+                            {changingPassword ? 'Updating…' : 'Update password'}
+                          </button>
+                        </div>
+                      </form>
+                    </div>
+
+                    <div className="p-4 rounded-xl border border-[#1A1917]/10 dark:border-[#FFFFFF]/10 bg-white dark:bg-[#202229] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <KeyRound className="w-3.5 h-3.5 text-[#2563EB] dark:text-[#38BDF8]" />
+                          <p className="text-xs font-semibold text-[#1A1917] dark:text-[#F4F3EF]">
+                            Account recovery key
+                          </p>
+                        </div>
+                        <p className="text-[11px] text-[#6E6A63] dark:text-[#8B8F9A] mt-0.5">
+                          Saved on this device automatically so you can reset your password even after logging out.
+                        </p>
+                        {recoveryKey && (
+                          <p className="mt-1.5 text-xs font-mono-tabular text-[#1A1917] dark:text-[#F4F3EF] break-all">
+                            {showRecoveryKey ? recoveryKey : '•••• •••• •••• •••• •••• ••••'}
+                          </p>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {recoveryKey && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setShowRecoveryKey((v) => !v)}
+                              className="px-2.5 py-1.5 rounded-lg text-xs border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 text-[#1A1917] dark:text-[#F4F3EF] hover:bg-[#1A1917]/5 dark:hover:bg-[#FFFFFF]/8 cursor-pointer"
+                            >
+                              {showRecoveryKey ? 'Hide' : 'Show'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyRecoveryKey()}
+                              className="px-2.5 py-1.5 rounded-lg text-xs border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 text-[#1A1917] dark:text-[#F4F3EF] hover:bg-[#1A1917]/5 dark:hover:bg-[#FFFFFF]/8 cursor-pointer"
+                            >
+                              {copiedRecoveryKey ? 'Copied' : 'Copy'}
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          disabled={rotatingRecoveryKey}
+                          onClick={() => void handleRotateRecoveryKey()}
+                          className="px-2.5 py-1.5 rounded-lg text-xs border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 text-[#1A1917] dark:text-[#F4F3EF] hover:bg-[#1A1917]/5 dark:hover:bg-[#FFFFFF]/8 cursor-pointer disabled:opacity-60"
+                        >
+                          {rotatingRecoveryKey ? 'Rotating…' : recoveryKey ? 'Rotate' : 'Generate'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 <div className="pt-2 border-t border-[#1A1917]/8 dark:border-[#FFFFFF]/8">
                   <div className="flex items-center justify-between mb-3">
                     <h3 className="text-base font-semibold text-[#1A1917] dark:text-[#F4F3EF]">
@@ -735,7 +1431,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                     <div>
                       <p className="text-sm font-semibold text-[#1A1917] dark:text-[#F4F3EF]">
-                        Monthly Token Usage · {currentPlan.name}
+                        Monthly Token Usage · {currentPlan.name}{roleLabel ? ` · ${roleLabel}` : ''}
                       </p>
                       <p className="text-xs text-[#6E6A63] dark:text-[#8B8F9A]">
                         {remainingTokens.toLocaleString()} tokens remaining this period
@@ -759,7 +1455,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                   <div className="flex items-center justify-between text-xs text-[#6E6A63] dark:text-[#8B8F9A] font-mono-tabular">
                     <span>{usage.totalTokens.toLocaleString()} used ({usagePct}%)</span>
-                    <span>{currentPlan.monthlyTokenLimit.toLocaleString()} limit</span>
+                    <span>{effectiveTokenLimit.toLocaleString()} limit</span>
                   </div>
 
                   <div className="grid grid-cols-3 gap-3 mt-4 pt-4 border-t border-[#1A1917]/8 dark:border-[#FFFFFF]/8 text-xs">
@@ -941,6 +1637,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 )}
               </div>
+            )}
+
+            {activeTab === 'user-base' && canViewUserBase && (
+              <UserBasePanel
+                currentAccount={account}
+                onAdminSelfUpdated={onAdminSelfUpdated}
+              />
             )}
 
             {activeTab === 'appearance' && (
@@ -1513,7 +2216,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         ? 'Download the standalone EasyAI.exe Windows app for full parity with the web workspace.'
                         : 'Use your browser’s “Install App” option to launch EasyAI in a standalone desktop window with keyboard shortcuts (Ctrl+, for Settings).'}
                   </p>
-                  {account?.role === 'admin' && !desktopExeStatus.loading && !desktopExeStatus.available && (
+                  {isOwnerAccount(account) && !desktopExeStatus.loading && !desktopExeStatus.available && (
                     <p className="text-[11px] text-[#6E6A63] dark:text-[#8B8F9A] border-t border-[#1A1917]/8 dark:border-[#FFFFFF]/10 pt-3">
                       Admin: Run <code>build-windows-exe.bat</code> on Windows to compile <code>EasyAI.exe</code>, then set <code>DESKTOP_EXE_URL</code> (Cloudflare/server env) or place it at <code>public/downloads/EasyAI.exe</code> so users download only the binary.
                     </p>
@@ -1530,24 +2233,139 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
 interface AuthModalProps {
   initialMode: 'login' | 'signup';
+  initialResetToken?: string | null;
+  onClearResetToken?: () => void;
   onSuccess: (payload: { account: UserAccount; usage: UsageStats; callMeName: string }) => void;
 }
 
+type ResetStage = 'request-email' | 'email-sent' | 'confirm-token';
+
 export const AuthModal: React.FC<AuthModalProps> = ({
   initialMode,
+  initialResetToken,
+  onClearResetToken,
   onSuccess,
 }) => {
-  const [mode, setMode] = useState<'login' | 'signup'>(initialMode);
+  const [mode, setMode] = useState<'login' | 'signup' | 'reset'>(() =>
+    initialResetToken ? 'reset' : initialMode
+  );
+  const [resetStage, setResetStage] = useState<ResetStage>(() =>
+    initialResetToken ? 'confirm-token' : 'request-email'
+  );
+  const [resetToken, setResetToken] = useState<string>(initialResetToken || '');
+  const [verifyingResetToken, setVerifyingResetToken] = useState<boolean>(Boolean(initialResetToken));
+  const [resetTokenValid, setResetTokenValid] = useState<boolean>(false);
+  const [resetMaskedEmail, setResetMaskedEmail] = useState<string>('');
+
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const savedAccounts = useMemo(() => getSavedLocalAccounts(), [mode]);
+
+  useEffect(() => {
+    if (initialResetToken) {
+      setMode('reset');
+      setResetStage('confirm-token');
+      setResetToken(initialResetToken);
+      setError(null);
+      setVerifyingResetToken(true);
+      setResetTokenValid(false);
+      void verifyPasswordResetTokenWithSync(initialResetToken).then((res) => {
+        setVerifyingResetToken(false);
+        if (res.valid) {
+          setResetTokenValid(true);
+          setResetMaskedEmail(res.maskedEmail || '');
+        } else {
+          setResetTokenValid(false);
+          setError(res.error || 'This password reset link is invalid or has expired.');
+        }
+      });
+    }
+  }, [initialResetToken]);
+
+  useEffect(() => {
+    if (!initialResetToken) {
+      setMode(initialMode);
+      setResetStage('request-email');
+      setError(null);
+    }
+  }, [initialMode, initialResetToken]);
+
+  useEffect(() => {
+    if (mode === 'login' && !email && savedAccounts.length > 0) {
+      setEmail(savedAccounts[0].email);
+    }
+  }, [mode, email, savedAccounts]);
+
+  const handleSelectSavedAccount = (acc: UserAccount, targetMode: 'login' | 'reset' = 'login') => {
+    setEmail(acc.email);
+    setMode(targetMode);
+    if (targetMode === 'reset') {
+      setResetStage('request-email');
+    }
+    setPassword('');
+    setConfirmPassword('');
+    setError(null);
+  };
+
+  const handleOpenReset = () => {
+    setMode('reset');
+    setResetStage('request-email');
+    setPassword('');
+    setConfirmPassword('');
+    setError(null);
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
     setError(null);
+
+    if (mode === 'reset') {
+      if (resetStage === 'request-email') {
+        setSubmitting(true);
+        try {
+          const res = await requestPasswordResetEmail(email);
+          if (!res.ok) {
+            setError(res.error || 'Could not send reset email.');
+            return;
+          }
+          setResetStage('email-sent');
+        } finally {
+          setSubmitting(false);
+        }
+        return;
+      }
+
+      if (resetStage === 'confirm-token') {
+        if (password.length < 4) {
+          setError('New password must be at least 4 characters.');
+          return;
+        }
+        if (password !== confirmPassword) {
+          setError('New passwords do not match.');
+          return;
+        }
+        setSubmitting(true);
+        try {
+          const res = await confirmPasswordResetWithSync(resetToken, password);
+          if (!res.ok) {
+            setError(res.error);
+            return;
+          }
+          onSuccess({ account: res.account, usage: res.usage, callMeName: res.callMeName });
+        } finally {
+          setSubmitting(false);
+        }
+        return;
+      }
+      return;
+    }
+
     setSubmitting(true);
     try {
       if (mode === 'signup') {
@@ -1572,47 +2390,103 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-[4px]">
-      <div className="w-full max-w-md rounded-2xl border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#FAF9F5] dark:bg-[#16181D] shadow-2xl overflow-hidden">
+      <div className="w-full max-w-md max-h-[92vh] overflow-y-auto rounded-2xl border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-[#FAF9F5] dark:bg-[#16181D] shadow-2xl">
         <div className="flex items-center justify-between px-6 py-4 border-b border-[#1A1917]/8 dark:border-[#FFFFFF]/10">
           <div className="flex items-center gap-2.5">
             <EasyMark size={26} />
             <h2 className="font-editorial text-lg font-medium text-[#1A1917] dark:text-[#F4F3EF]">
-              {mode === 'login' ? 'Log in to EasyAI' : 'Create your EasyAI account'}
+              {mode === 'login'
+                ? 'Log in to EasyAI'
+                : mode === 'signup'
+                  ? 'Create your EasyAI account'
+                  : resetStage === 'confirm-token'
+                    ? 'Choose a new password'
+                    : 'Reset your password'}
             </h2>
           </div>
         </div>
 
         <form onSubmit={(e) => void handleSubmit(e)} className="p-6 space-y-4">
-          <div className="flex items-center gap-1 p-1 rounded-lg bg-[#1A1917]/6 dark:bg-[#FFFFFF]/8">
-            <button
-              type="button"
-              onClick={() => {
-                setMode('login');
-                setError(null);
-              }}
-              className={`flex-1 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
-                mode === 'login'
-                  ? 'bg-white dark:bg-[#23262F] text-[#1A1917] dark:text-[#F4F3EF] shadow-xs'
-                  : 'text-[#6E6A63] dark:text-[#8B8F9A]'
-              }`}
-            >
-              Log in
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMode('signup');
-                setError(null);
-              }}
-              className={`flex-1 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
-                mode === 'signup'
-                  ? 'bg-white dark:bg-[#23262F] text-[#1A1917] dark:text-[#F4F3EF] shadow-xs'
-                  : 'text-[#6E6A63] dark:text-[#8B8F9A]'
-              }`}
-            >
-              Sign up
-            </button>
-          </div>
+          {resetStage !== 'confirm-token' && (
+            <div className="flex items-center gap-1 p-1 rounded-lg bg-[#1A1917]/6 dark:bg-[#FFFFFF]/8">
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('login');
+                  setError(null);
+                }}
+                className={`flex-1 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
+                  mode === 'login' || mode === 'reset'
+                    ? 'bg-white dark:bg-[#23262F] text-[#1A1917] dark:text-[#F4F3EF] shadow-xs'
+                    : 'text-[#6E6A63] dark:text-[#8B8F9A]'
+                }`}
+              >
+                Log in
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('signup');
+                  setError(null);
+                }}
+                className={`flex-1 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
+                  mode === 'signup'
+                    ? 'bg-white dark:bg-[#23262F] text-[#1A1917] dark:text-[#F4F3EF] shadow-xs'
+                    : 'text-[#6E6A63] dark:text-[#8B8F9A]'
+                }`}
+              >
+                Sign up
+              </button>
+            </div>
+          )}
+
+          {mode !== 'signup' && resetStage !== 'confirm-token' && savedAccounts.length > 0 && (
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-medium text-[#6E6A63] dark:text-[#8B8F9A]">
+                Saved accounts on this device
+              </p>
+              <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                {savedAccounts.map((acc) => {
+                  const isSelected = email.trim().toLowerCase() === acc.email.toLowerCase();
+                  return (
+                    <div
+                      key={acc.email}
+                      className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border transition-colors ${
+                        isSelected
+                          ? 'border-[#2563EB]/60 bg-[#2563EB]/[0.06] dark:bg-[#38BDF8]/[0.08]'
+                          : 'border-[#1A1917]/10 dark:border-[#FFFFFF]/10 bg-white dark:bg-[#1C1E24]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSelectSavedAccount(acc, mode === 'reset' ? 'reset' : 'login')}
+                        className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                      >
+                        <div className="w-7 h-7 rounded-full bg-gradient-to-br from-[#2563EB] to-[#06B6D4] text-white flex items-center justify-center text-xs font-semibold shrink-0">
+                          {(acc.name?.[0] || acc.email[0] || 'U').toUpperCase()}
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-xs font-medium text-[#1A1917] dark:text-[#F4F3EF] truncate">
+                            {acc.name || acc.email}
+                          </p>
+                          <p className="text-[11px] text-[#6E6A63] dark:text-[#8B8F9A] truncate">
+                            {acc.email}
+                          </p>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectSavedAccount(acc, 'reset')}
+                        className="text-[11px] font-medium text-[#2563EB] dark:text-[#38BDF8] hover:underline shrink-0 cursor-pointer"
+                      >
+                        Reset
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {error && (
             <div className="px-3.5 py-2.5 rounded-xl border border-[#DC2626]/30 bg-[#DC2626]/10 text-xs text-[#DC2626] dark:text-[#FCA5A5]">
@@ -1620,69 +2494,266 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </div>
           )}
 
-          {mode === 'signup' && (
-            <div>
-              <label className="block text-xs font-medium text-[#4A4741] dark:text-[#C5C7CE] mb-1.5">
-                Full Name
-              </label>
-              <input
-                type="text"
-                required
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="Alex Morgan"
-                className="w-full px-3.5 py-2.5 rounded-xl border border-[#1A1917]/14 dark:border-[#FFFFFF]/14 bg-white dark:bg-[#111317] text-sm text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
-              />
-            </div>
+          {mode === 'reset' ? (
+            resetStage === 'email-sent' ? (
+              <div className="space-y-4">
+                <div className="p-4 rounded-xl border border-[#10B981]/30 bg-[#10B981]/10 space-y-2 text-center">
+                  <div className="w-9 h-9 rounded-full bg-[#10B981]/20 text-[#059669] dark:text-[#34D399] flex items-center justify-center mx-auto">
+                    <Mail className="w-4 h-4" />
+                  </div>
+                  <p className="text-sm font-semibold text-[#1A1917] dark:text-[#F4F3EF]">
+                    Check your email
+                  </p>
+                  <p className="text-xs text-[#4A4741] dark:text-[#C5C7CE] leading-relaxed">
+                    If an account exists for <span className="font-medium">{email}</span>, we sent a password reset link. Open the link in your email to change your password.
+                  </p>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setResetStage('request-email');
+                      setError(null);
+                    }}
+                    className="text-[#2563EB] dark:text-[#38BDF8] hover:underline cursor-pointer"
+                  >
+                    Send again or use another email
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('login');
+                      setError(null);
+                    }}
+                    className="text-[#6E6A63] dark:text-[#8B8F9A] hover:text-[#1A1917] dark:hover:text-[#F4F3EF] cursor-pointer"
+                  >
+                    Back to log in
+                  </button>
+                </div>
+              </div>
+            ) : resetStage === 'confirm-token' ? (
+              verifyingResetToken ? (
+                <div className="py-6 text-center text-xs text-[#6E6A63] dark:text-[#8B8F9A]">
+                  Verifying your password reset link…
+                </div>
+              ) : resetTokenValid ? (
+                <>
+                  {resetMaskedEmail && (
+                    <div className="px-3.5 py-2.5 rounded-xl border border-[#2563EB]/25 bg-[#2563EB]/[0.07] text-xs text-[#1A1917] dark:text-[#F4F3EF]">
+                      Setting a new password for <span className="font-semibold">{resetMaskedEmail}</span>
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block text-xs font-medium text-[#4A4741] dark:text-[#C5C7CE] mb-1.5">
+                      New Password
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={4}
+                      value={password}
+                      onChange={(e) => {
+                        setPassword(e.target.value);
+                        if (error) setError(null);
+                      }}
+                      placeholder="Min 4 characters"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-[#1A1917]/14 dark:border-[#FFFFFF]/14 bg-white dark:bg-[#111317] text-sm text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-[#4A4741] dark:text-[#C5C7CE] mb-1.5">
+                      Confirm New Password
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={4}
+                      value={confirmPassword}
+                      onChange={(e) => {
+                        setConfirmPassword(e.target.value);
+                        if (error) setError(null);
+                      }}
+                      placeholder="Repeat new password"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-[#1A1917]/14 dark:border-[#FFFFFF]/14 bg-white dark:bg-[#111317] text-sm text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="w-full py-2.5 rounded-xl text-sm font-medium bg-[#2563EB] text-white hover:bg-[#1D4ED8] transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    {submitting ? 'Updating password…' : 'Save new password & log in'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClearResetToken?.();
+                      setMode('login');
+                      setResetStage('request-email');
+                      setPassword('');
+                      setConfirmPassword('');
+                      setError(null);
+                    }}
+                    className="w-full py-1.5 text-xs font-medium text-[#6E6A63] dark:text-[#8B8F9A] hover:text-[#1A1917] dark:hover:text-[#F4F3EF] cursor-pointer"
+                  >
+                    Cancel and go to log in
+                  </button>
+                </>
+              ) : (
+                <div className="space-y-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClearResetToken?.();
+                      setResetStage('request-email');
+                      setError(null);
+                    }}
+                    className="w-full py-2.5 rounded-xl text-sm font-medium bg-[#2563EB] text-white hover:bg-[#1D4ED8] transition-colors cursor-pointer"
+                  >
+                    Request a new reset link
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClearResetToken?.();
+                      setMode('login');
+                      setResetStage('request-email');
+                      setError(null);
+                    }}
+                    className="w-full py-1.5 text-xs font-medium text-[#6E6A63] dark:text-[#8B8F9A] hover:text-[#1A1917] dark:hover:text-[#F4F3EF] cursor-pointer"
+                  >
+                    Back to log in
+                  </button>
+                </div>
+              )
+            ) : (
+              <>
+                <p className="text-xs text-[#6E6A63] dark:text-[#8B8F9A] leading-relaxed">
+                  Enter your account email and we&apos;ll send you a link to change your password.
+                </p>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#4A4741] dark:text-[#C5C7CE] mb-1.5">
+                    Email Address
+                  </label>
+                  <input
+                    type="email"
+                    inputMode="email"
+                    autoComplete="email"
+                    required
+                    value={email}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      if (error) setError(null);
+                    }}
+                    placeholder="you@example.com"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-[#1A1917]/14 dark:border-[#FFFFFF]/14 bg-white dark:bg-[#111317] text-sm text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="w-full py-2.5 rounded-xl text-sm font-medium bg-[#2563EB] text-white hover:bg-[#1D4ED8] transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  {submitting ? 'Sending reset link…' : 'Send reset link'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('login');
+                    setError(null);
+                  }}
+                  className="w-full py-1.5 text-xs font-medium text-[#2563EB] dark:text-[#38BDF8] hover:underline cursor-pointer"
+                >
+                  Back to log in
+                </button>
+              </>
+            )
+          ) : (
+            <>
+              {mode === 'signup' && (
+                <div>
+                  <label className="block text-xs font-medium text-[#4A4741] dark:text-[#C5C7CE] mb-1.5">
+                    Full Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="Alex Morgan"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-[#1A1917]/14 dark:border-[#FFFFFF]/14 bg-white dark:bg-[#111317] text-sm text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-[#4A4741] dark:text-[#C5C7CE] mb-1.5">
+                  {mode === 'signup' ? 'Email Address' : 'Email or Username'}
+                </label>
+                <input
+                  type={mode === 'signup' ? 'email' : 'text'}
+                  inputMode="email"
+                  autoComplete="username"
+                  required
+                  value={email}
+                  onChange={(e) => {
+                    setEmail(e.target.value);
+                    if (error) setError(null);
+                  }}
+                  placeholder="you@example.com"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#1A1917]/14 dark:border-[#FFFFFF]/14 bg-white dark:bg-[#111317] text-sm text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-xs font-medium text-[#4A4741] dark:text-[#C5C7CE]">
+                    Password
+                  </label>
+                  {mode === 'login' && (
+                    <button
+                      type="button"
+                      onClick={handleOpenReset}
+                      className="text-xs font-medium text-[#2563EB] dark:text-[#38BDF8] hover:underline cursor-pointer"
+                    >
+                      Forgot / Reset password?
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="password"
+                  required
+                  minLength={4}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#1A1917]/14 dark:border-[#FFFFFF]/14 bg-white dark:bg-[#111317] text-sm text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={submitting}
+                className="w-full py-2.5 rounded-xl text-sm font-medium bg-[#2563EB] text-white hover:bg-[#1D4ED8] transition-colors cursor-pointer disabled:opacity-60"
+              >
+                {submitting
+                  ? mode === 'login'
+                    ? 'Logging in…'
+                    : 'Creating account…'
+                  : mode === 'login'
+                    ? 'Log in'
+                    : 'Sign up'}
+              </button>
+            </>
           )}
-
-          <div>
-            <label className="block text-xs font-medium text-[#4A4741] dark:text-[#C5C7CE] mb-1.5">
-              {mode === 'login' ? 'Email or Username' : 'Email Address'}
-            </label>
-            <input
-              type={mode === 'login' ? 'text' : 'email'}
-              inputMode="email"
-              autoComplete="username"
-              required
-              value={email}
-              onChange={(e) => {
-                setEmail(e.target.value);
-                if (error) setError(null);
-              }}
-              placeholder={mode === 'login' ? 'you@example.com' : 'you@example.com'}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-[#1A1917]/14 dark:border-[#FFFFFF]/14 bg-white dark:bg-[#111317] text-sm text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-[#4A4741] dark:text-[#C5C7CE] mb-1.5">
-              Password
-            </label>
-            <input
-              type="password"
-              required
-              minLength={4}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="••••••••"
-              className="w-full px-3.5 py-2.5 rounded-xl border border-[#1A1917]/14 dark:border-[#FFFFFF]/14 bg-white dark:bg-[#111317] text-sm text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
-            />
-          </div>
-
-          <button
-            type="submit"
-            disabled={submitting}
-            className="w-full py-2.5 rounded-xl text-sm font-medium bg-[#2563EB] text-white hover:bg-[#1D4ED8] transition-colors cursor-pointer disabled:opacity-60"
-          >
-            {submitting
-              ? mode === 'login'
-                ? 'Logging in…'
-                : 'Creating account…'
-              : mode === 'login'
-                ? 'Log in'
-                : 'Sign up'}
-          </button>
         </form>
       </div>
     </div>

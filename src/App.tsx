@@ -42,6 +42,8 @@ import {
   DEFAULT_USAGE,
   exportConversationToMarkdown,
   fetchSyncedAccount,
+  getAccountTokenLimit,
+  isOwnerAccount,
   loadAccountUsage,
   loadConversations,
   loadCurrentAccount,
@@ -180,6 +182,14 @@ export default function App() {
   const [authModalMode, setAuthModalMode] = useState<'login' | 'signup' | null>(() =>
     loadCurrentAccount() ? null : 'login'
   );
+  const [urlResetToken, setUrlResetToken] = useState<string | null>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      return params.get('reset_token')?.trim() || null;
+    } catch {
+      return null;
+    }
+  });
   const [artifactsLibraryOpen, setArtifactsLibraryOpen] = useState(false);
   const [pluginsModalOpen, setPluginsModalOpen] = useState(false);
   const [helpModalOpen, setHelpModalOpen] = useState(false);
@@ -221,6 +231,21 @@ export default function App() {
     }
   }, [preferences.theme]);
 
+  // Strip reset_token from address bar once captured so it isn't leaked in history
+  useEffect(() => {
+    if (!urlResetToken) return;
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('reset_token')) {
+        url.searchParams.delete('reset_token');
+        const cleaned = url.pathname + (url.searchParams.toString() ? `?${url.searchParams.toString()}` : '') + url.hash;
+        window.history.replaceState({}, '', cleaned);
+      }
+    } catch {
+      // Ignore
+    }
+  }, [urlResetToken]);
+
   // Live cross-device / website <-> desktop app sync for name, plan, and tokens
   useEffect(() => {
     if (!account) return;
@@ -237,7 +262,8 @@ export default function App() {
           prev.name === synced.account.name &&
           prev.plan === synced.account.plan &&
           prev.billingCycle === synced.account.billingCycle &&
-          prev.role === synced.account.role
+          prev.role === synced.account.role &&
+          (prev.customTokenLimit ?? null) === (synced.account.customTokenLimit ?? null)
         ) {
           return prev;
         }
@@ -610,7 +636,7 @@ export default function App() {
           if (account?.email) {
             saveAccountUsage(account.email, nextUsage);
           }
-          void pushAccountSync({ usage: nextUsage });
+          void pushAccountSync({ usage: nextUsage, usageDelta: finalUsage });
           return nextUsage;
         });
       } catch (err: unknown) {
@@ -676,13 +702,18 @@ export default function App() {
   );
 
   const currentPlanInfo = PLAN_CATALOG[account?.plan ?? 'free'];
-  const isOverTokenLimit = Boolean(
+  const effectiveTokenLimit = getAccountTokenLimit(account);
+  const isUnlimitedStaff = Boolean(
     account &&
-      account.role !== 'admin' &&
-      usage.totalTokens >= currentPlanInfo.monthlyTokenLimit
+      (isOwnerAccount(account) ||
+        ((account.role === 'admin' || account.role === 'co_founder') &&
+          typeof account.customTokenLimit !== 'number'))
+  );
+  const isOverTokenLimit = Boolean(
+    account && !isUnlimitedStaff && usage.totalTokens >= effectiveTokenLimit
   );
   const limitExceededMessage = isOverTokenLimit
-    ? `You've used ${usage.totalTokens.toLocaleString()} / ${currentPlanInfo.monthlyTokenLimit.toLocaleString()} tokens on ${currentPlanInfo.name}. Upgrade your plan to continue.`
+    ? `You've used ${usage.totalTokens.toLocaleString()} / ${effectiveTokenLimit.toLocaleString()} tokens on ${currentPlanInfo.name}. Upgrade your plan to continue.`
     : null;
 
   const handleSend = useCallback(
@@ -1335,6 +1366,10 @@ export default function App() {
             scheduleProfileSync({ name });
           }}
           onSelectPlan={handleSelectPlan}
+          onAdminSelfUpdated={({ account: updatedAcc, usage: updatedUsage }) => {
+            setAccount(updatedAcc);
+            setUsage(updatedUsage);
+          }}
           onResetUsage={() => {
             const fresh = resetUsageStorage(account?.email);
             setUsage(fresh);
@@ -1362,13 +1397,16 @@ export default function App() {
         />
       )}
 
-      {(!account || authModalMode) && (
+      {(!account || authModalMode || Boolean(urlResetToken)) && (
         <AuthModal
           initialMode={authModalMode ?? 'login'}
+          initialResetToken={urlResetToken}
+          onClearResetToken={() => setUrlResetToken(null)}
           onSuccess={({ account: acc, usage: restoredUsage, callMeName }) => {
             setAccount(acc);
             setUsage(restoredUsage);
             setAuthModalMode(null);
+            setUrlResetToken(null);
             setPreferences((p) => ({
               ...p,
               userName: acc.name || p.userName,
@@ -1401,7 +1439,7 @@ export default function App() {
 
       {downloadsModalOpen && (
         <DownloadAppsModal
-          isAdmin={account?.role === 'admin'}
+          isAdmin={isOwnerAccount(account)}
           onClose={() => setDownloadsModalOpen(false)}
         />
       )}

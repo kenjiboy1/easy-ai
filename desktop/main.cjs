@@ -306,6 +306,19 @@ function mergeUsageStats(existing, incoming, resetUsage) {
   };
 }
 
+function applyUsageDelta(existing, delta) {
+  const inTok = Math.max(0, Number(delta && delta.inputTokens) || 0);
+  const outTok = Math.max(0, Number(delta && delta.outputTokens) || 0);
+  const totTok = Math.max(inTok + outTok, Number(delta && delta.totalTokens) || 0);
+  return {
+    totalInputTokens: (existing.totalInputTokens || 0) + inTok,
+    totalOutputTokens: (existing.totalOutputTokens || 0) + outTok,
+    totalTokens: (existing.totalTokens || 0) + totTok,
+    messagesCount: (existing.messagesCount || 0) + 1,
+    periodStart: existing.periodStart || Date.now(),
+  };
+}
+
 function sha256Hex(text) {
   return crypto.createHash('sha256').update(text).digest('hex');
 }
@@ -334,6 +347,18 @@ function verifyDesktopToken(token, secret) {
   }
 }
 
+function generateRecoveryKey() {
+  return crypto.randomBytes(12).toString('hex');
+}
+
+function safeEqualStr(a, b) {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(String(a), 'utf8');
+  const bufB = Buffer.from(String(b), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 function getDesktopAccountsPath() {
   return path.join(app.getPath('userData'), 'accounts.json');
 }
@@ -357,15 +382,26 @@ function readDesktopAccounts() {
       role: 'admin',
       plan: 'max',
       billingCycle: 'monthly',
+      customTokenLimit: null,
       createdAt: 1735689600000,
       updatedAt: Date.now(),
       callMeName: '',
       passwordHash: sha256Hex('EasyAI-Admin!26'),
+      recoveryKey: generateRecoveryKey(),
       usage: emptyUsage(),
     };
     writeDesktopAccounts(map);
   }
   return map;
+}
+
+function ensureDesktopRecoveryKey(acc, store) {
+  if (!acc.recoveryKey) {
+    acc.recoveryKey = generateRecoveryKey();
+    store[acc.email] = acc;
+    writeDesktopAccounts(store);
+  }
+  return acc.recoveryKey;
 }
 
 function writeDesktopAccounts(map) {
@@ -377,7 +413,16 @@ function writeDesktopAccounts(map) {
 }
 
 function stripDesktopPassword(acc) {
-  const { passwordHash: _omit, usage, callMeName, ...account } = acc;
+  const {
+    passwordHash: _omit,
+    recoveryKey: _omitRecovery,
+    resetNonce: _omitNonce,
+    resetExpiresAt: _omitExp,
+    lastResetEmailAt: _omitLastEmail,
+    usage,
+    callMeName,
+    ...account
+  } = acc;
   return {
     account,
     usage: usage || emptyUsage(),
@@ -385,11 +430,52 @@ function stripDesktopPassword(acc) {
   };
 }
 
+function maskDesktopEmail(email) {
+  const atIdx = String(email || '').indexOf('@');
+  if (atIdx <= 1) return email;
+  return `${email.slice(0, Math.min(2, atIdx))}***${email.slice(atIdx)}`;
+}
+
+function signDesktopResetToken(email, nonce, passwordHash, exp, secret) {
+  const pwdFp = sha256Hex(passwordHash).slice(0, 16);
+  const payloadB64 = Buffer.from(
+    JSON.stringify({ purpose: 'pw_reset', email, nonce, pwdFp, exp })
+  ).toString('base64url');
+  const sigB64 = crypto.createHmac('sha256', secret).update(payloadB64).digest('base64url');
+  return `${payloadB64}.${sigB64}`;
+}
+
+function verifyDesktopResetToken(token, secret) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  const expected = crypto.createHmac('sha256', secret).update(payloadB64).digest('base64url');
+  if (!safeEqualStr(sigB64, expected)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (
+      !parsed ||
+      parsed.purpose !== 'pw_reset' ||
+      typeof parsed.email !== 'string' ||
+      typeof parsed.nonce !== 'string' ||
+      typeof parsed.pwdFp !== 'string' ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp <= Date.now()
+    ) {
+      return null;
+    }
+    return { email: parsed.email, nonce: parsed.nonce, pwdFp: parsed.pwdFp, exp: parsed.exp };
+  } catch {
+    return null;
+  }
+}
+
 async function createDesktopServer() {
   const distDir = resolveDistDir();
 
   const server = http.createServer(async (req, res) => {
-    const urlPath = (req.url || '/').split('?')[0];
+    const rawReqUrl = req.url || '/';
+    const urlPath = rawReqUrl.split('?')[0];
     const settings = loadDesktopSettings();
 
     if (urlPath === '/api/health') {
@@ -409,7 +495,7 @@ async function createDesktopServer() {
       return;
     }
 
-    if (urlPath.startsWith('/api/auth/')) {
+    if (urlPath.startsWith('/api/auth/') || urlPath.startsWith('/api/admin/')) {
       if (settings.remoteUrl) {
         try {
           const headers = { 'Content-Type': 'application/json' };
@@ -421,7 +507,7 @@ async function createDesktopServer() {
             const body = await readJsonBody(req).catch(() => ({}));
             fetchOpts.body = JSON.stringify(body);
           }
-          const upstream = await fetch(`${settings.remoteUrl}${urlPath}`, fetchOpts);
+          const upstream = await fetch(`${settings.remoteUrl}${rawReqUrl}`, fetchOpts);
           const text = await upstream.text();
           res.writeHead(upstream.status, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(text);
@@ -451,6 +537,7 @@ async function createDesktopServer() {
           return;
         }
         const now = Date.now();
+        const recoveryKey = generateRecoveryKey();
         const acc = {
           id: `usr_${now}`,
           name: cleanName,
@@ -462,12 +549,13 @@ async function createDesktopServer() {
           updatedAt: now,
           callMeName: String(body.callMeName || '').trim(),
           passwordHash: sha256Hex(password),
+          recoveryKey,
           usage: mergeUsageStats(emptyUsage(), body.usage),
         };
         store[cleanEmail] = acc;
         writeDesktopAccounts(store);
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ synced: true, token: signDesktopToken(cleanEmail, secret), ...stripDesktopPassword(acc) }));
+        res.end(JSON.stringify({ synced: true, token: signDesktopToken(cleanEmail, secret), recoveryKey, ...stripDesktopPassword(acc) }));
         return;
       }
 
@@ -493,6 +581,7 @@ async function createDesktopServer() {
             updatedAt: now,
             callMeName: String(body.localMigration.callMeName || '').trim(),
             passwordHash: pwHash,
+            recoveryKey: generateRecoveryKey(),
             usage: mergeUsageStats(emptyUsage(), body.localMigration.usage),
           };
           store[cleanEmail] = acc;
@@ -503,8 +592,147 @@ async function createDesktopServer() {
           res.end(JSON.stringify({ synced: true, error: 'Incorrect email or password.' }));
           return;
         }
+        const recoveryKey = ensureDesktopRecoveryKey(acc, store);
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ synced: true, token: signDesktopToken(cleanEmail, secret), ...stripDesktopPassword(acc) }));
+        res.end(JSON.stringify({ synced: true, token: signDesktopToken(cleanEmail, secret), recoveryKey, ...stripDesktopPassword(acc) }));
+        return;
+      }
+
+      if (urlPath === '/api/auth/reset-password' && req.method === 'POST') {
+        const body = await readJsonBody(req).catch(() => ({}));
+        const rawEmail = String(body.email || '').trim().toLowerCase();
+        const cleanEmail = rawEmail === 'admin' ? 'admin@easyai.app' : rawEmail;
+        const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+        if (!cleanEmail) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, error: 'Email or username is required.' }));
+          return;
+        }
+        if (newPassword.length < 4 || newPassword.length > 128) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, error: 'New password must be 4 to 128 characters.' }));
+          return;
+        }
+        const store = readDesktopAccounts();
+        const acc = store[cleanEmail];
+        if (!acc) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, error: 'No account found for that email.' }));
+          return;
+        }
+        const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+        const suppliedKey = typeof body.recoveryKey === 'string' ? body.recoveryKey.trim() : '';
+        const hasValidCurrent =
+          Boolean(currentPassword) &&
+          (acc.passwordHash === sha256Hex(currentPassword) ||
+            acc.passwordHash === sha256Hex(currentPassword.trim()));
+        const hasValidRecovery =
+          Boolean(suppliedKey) && Boolean(acc.recoveryKey) && safeEqualStr(suppliedKey, acc.recoveryKey || '');
+        if (!hasValidCurrent && !hasValidRecovery) {
+          res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, error: 'Enter your current password or valid recovery key to reset this password.' }));
+          return;
+        }
+        const recoveryKey = ensureDesktopRecoveryKey(acc, store);
+        const updated = {
+          ...acc,
+          passwordHash: sha256Hex(newPassword),
+          recoveryKey,
+          resetNonce: undefined,
+          resetExpiresAt: undefined,
+          updatedAt: Date.now(),
+        };
+        store[cleanEmail] = updated;
+        writeDesktopAccounts(store);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ synced: true, token: signDesktopToken(cleanEmail, secret), recoveryKey, ...stripDesktopPassword(updated) }));
+        return;
+      }
+
+      if (urlPath === '/api/auth/request-password-reset' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({
+          synced: true,
+          sent: false,
+          emailNotConfigured: true,
+          error: 'Link EasyAI Desktop to your web backend (remoteUrl) with email sending enabled to send reset links.',
+        }));
+        return;
+      }
+
+      if (urlPath === '/api/auth/verify-reset-token' && req.method === 'GET') {
+        const qIdx = rawReqUrl.indexOf('?');
+        const params = new URLSearchParams(qIdx >= 0 ? rawReqUrl.slice(qIdx + 1) : '');
+        const token = String(params.get('token') || '').trim();
+        const parsed = verifyDesktopResetToken(token, secret);
+        if (!parsed) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, valid: false, error: 'This reset link is invalid or has expired.' }));
+          return;
+        }
+        const store = readDesktopAccounts();
+        const acc = store[parsed.email];
+        const pwdFp = acc ? sha256Hex(acc.passwordHash).slice(0, 16) : '';
+        if (
+          !acc ||
+          !acc.resetNonce ||
+          !acc.resetExpiresAt ||
+          acc.resetExpiresAt <= Date.now() ||
+          !safeEqualStr(acc.resetNonce, parsed.nonce) ||
+          !safeEqualStr(pwdFp, parsed.pwdFp)
+        ) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, valid: false, error: 'This reset link is invalid or has already been used.' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ synced: true, valid: true, maskedEmail: maskDesktopEmail(acc.email) }));
+        return;
+      }
+
+      if (urlPath === '/api/auth/confirm-password-reset' && req.method === 'POST') {
+        const body = await readJsonBody(req).catch(() => ({}));
+        const token = typeof body.token === 'string' ? body.token.trim() : '';
+        const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+        if (newPassword.length < 4 || newPassword.length > 128) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, error: 'New password must be 4 to 128 characters.' }));
+          return;
+        }
+        const parsed = verifyDesktopResetToken(token, secret);
+        if (!parsed) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, error: 'This reset link is invalid or has expired.' }));
+          return;
+        }
+        const store = readDesktopAccounts();
+        const acc = store[parsed.email];
+        const pwdFp = acc ? sha256Hex(acc.passwordHash).slice(0, 16) : '';
+        if (
+          !acc ||
+          !acc.resetNonce ||
+          !acc.resetExpiresAt ||
+          acc.resetExpiresAt <= Date.now() ||
+          !safeEqualStr(acc.resetNonce, parsed.nonce) ||
+          !safeEqualStr(pwdFp, parsed.pwdFp)
+        ) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, error: 'This reset link is invalid or has already been used.' }));
+          return;
+        }
+        const recoveryKey = ensureDesktopRecoveryKey(acc, store);
+        const updated = {
+          ...acc,
+          passwordHash: sha256Hex(newPassword),
+          recoveryKey,
+          resetNonce: undefined,
+          resetExpiresAt: undefined,
+          updatedAt: Date.now(),
+        };
+        store[parsed.email] = updated;
+        writeDesktopAccounts(store);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ synced: true, token: signDesktopToken(parsed.email, secret), recoveryKey, ...stripDesktopPassword(updated) }));
         return;
       }
 
@@ -525,8 +753,63 @@ async function createDesktopServer() {
           res.end(JSON.stringify({ synced: true, error: 'Account not found.' }));
           return;
         }
+        const recoveryKey = ensureDesktopRecoveryKey(acc, store);
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ synced: true, ...stripDesktopPassword(acc) }));
+        res.end(JSON.stringify({ synced: true, recoveryKey, ...stripDesktopPassword(acc) }));
+        return;
+      }
+
+      if (urlPath === '/api/auth/change-password' && req.method === 'POST') {
+        const store = readDesktopAccounts();
+        const acc = store[authedEmail];
+        if (!acc) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, error: 'Account not found.' }));
+          return;
+        }
+        const body = await readJsonBody(req).catch(() => ({}));
+        const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+        const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+        if (newPassword.length < 4 || newPassword.length > 128) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, error: 'New password must be 4 to 128 characters.' }));
+          return;
+        }
+        if (
+          acc.passwordHash !== sha256Hex(currentPassword) &&
+          acc.passwordHash !== sha256Hex(currentPassword.trim())
+        ) {
+          res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, error: 'Current password is incorrect.' }));
+          return;
+        }
+        const recoveryKey = ensureDesktopRecoveryKey(acc, store);
+        const updated = {
+          ...acc,
+          passwordHash: sha256Hex(newPassword),
+          recoveryKey,
+          updatedAt: Date.now(),
+        };
+        store[authedEmail] = updated;
+        writeDesktopAccounts(store);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ synced: true, ok: true, recoveryKey }));
+        return;
+      }
+
+      if (urlPath === '/api/auth/recovery-key/rotate' && req.method === 'POST') {
+        const store = readDesktopAccounts();
+        const acc = store[authedEmail];
+        if (!acc) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, error: 'Account not found.' }));
+          return;
+        }
+        const recoveryKey = generateRecoveryKey();
+        store[authedEmail] = { ...acc, recoveryKey, updatedAt: Date.now() };
+        writeDesktopAccounts(store);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ synced: true, recoveryKey }));
         return;
       }
 
@@ -539,13 +822,25 @@ async function createDesktopServer() {
           return;
         }
         const body = await readJsonBody(req).catch(() => ({}));
+        const allowedPlans = ['free', 'pro', 'max'];
+        let nextPlan = current.plan;
+        if (body.plan && allowedPlans.includes(body.plan)) {
+          if (authedEmail === 'admin@easyai.app' || body.plan === 'free') {
+            nextPlan = body.plan;
+          }
+        }
+        const nextUsage = body.resetUsage
+          ? emptyUsage()
+          : body.usageDelta
+            ? applyUsageDelta(current.usage || emptyUsage(), body.usageDelta)
+            : mergeUsageStats(current.usage || emptyUsage(), body.usage, false);
         const updated = {
           ...current,
           name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : current.name,
           callMeName: typeof body.callMeName === 'string' ? body.callMeName.trim() : current.callMeName || '',
-          plan: body.plan || current.plan,
-          billingCycle: body.billingCycle || current.billingCycle,
-          usage: mergeUsageStats(current.usage || emptyUsage(), body.usage, body.resetUsage),
+          plan: nextPlan,
+          billingCycle: body.billingCycle === 'annual' ? 'annual' : body.billingCycle === 'monthly' ? 'monthly' : current.billingCycle,
+          usage: nextUsage,
           updatedAt: Date.now(),
         };
         store[authedEmail] = updated;
@@ -553,6 +848,90 @@ async function createDesktopServer() {
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ synced: true, ...stripDesktopPassword(updated) }));
         return;
+      }
+
+      if (urlPath.startsWith('/api/admin/')) {
+        if (authedEmail !== 'admin@easyai.app') {
+          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, error: 'Owner account access only.' }));
+          return;
+        }
+        if (urlPath === '/api/admin/users' && req.method === 'GET') {
+          const store = readDesktopAccounts();
+          const users = Object.values(store)
+            .map((acc) => ({ ...stripDesktopPassword(acc), updatedAt: acc.updatedAt }))
+            .sort((a, b) => {
+              if (a.account.email === 'admin@easyai.app') return -1;
+              if (b.account.email === 'admin@easyai.app') return 1;
+              return (b.account.createdAt || 0) - (a.account.createdAt || 0);
+            });
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, users }));
+          return;
+        }
+        if (urlPath === '/api/admin/users/update' && req.method === 'POST') {
+          const body = await readJsonBody(req).catch(() => ({}));
+          const targetEmail = String(body.email || '').trim().toLowerCase();
+          const store = readDesktopAccounts();
+          const current = store[targetEmail];
+          if (!current) {
+            res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ synced: true, error: 'User account not found.' }));
+            return;
+          }
+          let nextPasswordHash = current.passwordHash;
+          if (typeof body.newPassword === 'string' && body.newPassword.length > 0) {
+            if (body.newPassword.length < 4 || body.newPassword.length > 128) {
+              res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ synced: true, error: 'New password must be 4 to 128 characters.' }));
+              return;
+            }
+            nextPasswordHash = sha256Hex(body.newPassword);
+          }
+          const allowedRoles = ['user', 'support', 'admin', 'co_founder'];
+          const allowedPlans = ['free', 'pro', 'max'];
+          const nextRole =
+            targetEmail === 'admin@easyai.app'
+              ? 'admin'
+              : body.role && allowedRoles.includes(body.role)
+                ? body.role
+                : current.role;
+          const nextPlan = body.plan && allowedPlans.includes(body.plan) ? body.plan : current.plan;
+          const nextBilling =
+            body.billingCycle === 'annual' ? 'annual' : body.billingCycle === 'monthly' ? 'monthly' : current.billingCycle;
+          let nextLimit = current.customTokenLimit ?? null;
+          if (body.customTokenLimit === null) {
+            nextLimit = null;
+          } else if (typeof body.customTokenLimit === 'number' && Number.isFinite(body.customTokenLimit)) {
+            nextLimit = Math.min(1000000000, Math.max(0, Math.floor(body.customTokenLimit)));
+          }
+          const baseUsage = current.usage || emptyUsage();
+          let nextUsage = baseUsage;
+          if (typeof body.totalTokens === 'number' && Number.isFinite(body.totalTokens)) {
+            const clampedTotal = Math.min(1000000000, Math.max(0, Math.floor(body.totalTokens)));
+            nextUsage = {
+              ...baseUsage,
+              totalInputTokens: clampedTotal,
+              totalOutputTokens: 0,
+              totalTokens: clampedTotal,
+            };
+          }
+          const updated = {
+            ...current,
+            role: nextRole,
+            plan: nextPlan,
+            billingCycle: nextBilling,
+            customTokenLimit: nextLimit,
+            passwordHash: nextPasswordHash,
+            usage: nextUsage,
+            updatedAt: Date.now(),
+          };
+          store[targetEmail] = updated;
+          writeDesktopAccounts(store);
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ synced: true, user: { ...stripDesktopPassword(updated), updatedAt: updated.updatedAt } }));
+          return;
+        }
       }
     }
 

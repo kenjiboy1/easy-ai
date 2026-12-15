@@ -16,14 +16,24 @@ export interface UsageStats {
   periodStart: number;
 }
 
+export type UserRole = 'user' | 'support' | 'admin' | 'co_founder';
+
 export interface UserAccount {
   id: string;
   name: string;
   email: string;
-  role?: 'admin' | 'user';
+  role?: UserRole;
   plan: SubscriptionPlanId;
   billingCycle: 'monthly' | 'annual';
+  customTokenLimit?: number | null;
   createdAt: number;
+}
+
+export interface AdminManagedUser {
+  account: UserAccount;
+  usage: UsageStats;
+  callMeName: string;
+  updatedAt?: number;
 }
 
 export interface Attachment {

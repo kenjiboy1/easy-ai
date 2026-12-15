@@ -1,10 +1,13 @@
 import {
+  AdminManagedUser,
   Conversation,
   Project,
   SubscriptionPlanId,
+  TokenUsage,
   UsageStats,
   UserAccount,
   UserPreferences,
+  UserRole,
 } from '../types/chat';
 
 const CONVERSATIONS_KEY = 'easyai_conversations_v1';
@@ -13,9 +16,39 @@ const PREFS_KEY = 'easyai_preferences_v1';
 const ACCOUNT_KEY = 'easyai_account_v1';
 const ACCOUNTS_DB_KEY = 'easyai_accounts_db_v1';
 const AUTH_TOKEN_KEY = 'easyai_auth_token_v1';
+const AUTH_RECOVERY_MAP_KEY = 'easyai_recovery_keys_v1';
 const USAGE_KEY = 'easyai_usage_v1';
 
 export const DISCORD_SERVER_URL = 'https://discord.gg/easyai';
+export const OWNER_EMAIL = 'admin@easyai.app';
+
+export const ROLE_LABELS: Record<UserRole, string> = {
+  user: 'User',
+  support: 'Support',
+  admin: 'Admin',
+  co_founder: 'Co-Founder',
+};
+
+export function isOwnerAccount(account: UserAccount | null | undefined): boolean {
+  return Boolean(account && (account.email === OWNER_EMAIL || account.id === 'usr_admin'));
+}
+
+export function getRoleLabel(role: UserRole | undefined): string {
+  if (!role || role === 'user') return '';
+  return ROLE_LABELS[role] || '';
+}
+
+export function getAccountTokenLimit(account: UserAccount | null | undefined): number {
+  const planLimit = PLAN_CATALOG[account?.plan ?? 'free'].monthlyTokenLimit;
+  if (
+    typeof account?.customTokenLimit === 'number' &&
+    Number.isFinite(account.customTokenLimit) &&
+    account.customTokenLimit >= 0
+  ) {
+    return Math.floor(account.customTokenLimit);
+  }
+  return planLimit;
+}
 
 export const PLAN_CATALOG: Record<
   SubscriptionPlanId,
@@ -254,9 +287,51 @@ export function saveCurrentAccount(account: UserAccount | null): void {
 
 interface StoredCredentialAccount extends UserAccount {
   passwordHash: string;
+  recoveryKey?: string;
   usage?: UsageStats;
   callMeName?: string;
   updatedAt?: number;
+}
+
+function generateLocalRecoveryKey(): string {
+  const bytes = new Uint8Array(12);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function loadRecoveryKeyMap(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(AUTH_RECOVERY_MAP_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function loadRecoveryKeyForEmail(email: string): string | null {
+  const clean = email.trim().toLowerCase();
+  const target = clean === 'admin' ? OWNER_EMAIL : clean;
+  const map = loadRecoveryKeyMap();
+  return map[target] || null;
+}
+
+export function saveRecoveryKeyForEmail(email: string, recoveryKey: string | null | undefined): void {
+  if (!recoveryKey) return;
+  const clean = email.trim().toLowerCase();
+  const target = clean === 'admin' ? OWNER_EMAIL : clean;
+  try {
+    const map = loadRecoveryKeyMap();
+    map[target] = recoveryKey;
+    localStorage.setItem(AUTH_RECOVERY_MAP_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore
+  }
 }
 
 export function loadAuthToken(): string | null {
@@ -291,10 +366,11 @@ function simpleHash(input: string): string {
 const SEEDED_ADMIN_ACCOUNT: StoredCredentialAccount = {
   id: 'usr_admin',
   name: 'EasyAI Admin',
-  email: 'admin@easyai.app',
+  email: OWNER_EMAIL,
   role: 'admin',
   plan: 'max',
   billingCycle: 'monthly',
+  customTokenLimit: null,
   createdAt: 1735689600000,
   passwordHash: 'vpbbnu',
   usage: { ...DEFAULT_USAGE },
@@ -312,14 +388,13 @@ function loadAccountsDb(): StoredCredentialAccount[] {
           id: 'usr_admin',
           email: SEEDED_ADMIN_ACCOUNT.email,
           role: 'admin',
-          plan: 'max',
-          passwordHash: SEEDED_ADMIN_ACCOUNT.passwordHash,
+          passwordHash: existingAdmin.passwordHash || SEEDED_ADMIN_ACCOUNT.passwordHash,
           name: existingAdmin.name || SEEDED_ADMIN_ACCOUNT.name,
         }
       : SEEDED_ADMIN_ACCOUNT;
     const filtered = list.filter((a) => a.email !== SEEDED_ADMIN_ACCOUNT.email);
     const normalized = [mergedAdmin, ...filtered];
-    if (!existingAdmin || existingAdmin.passwordHash !== SEEDED_ADMIN_ACCOUNT.passwordHash) {
+    if (!existingAdmin || !existingAdmin.passwordHash) {
       saveAccountsDb(normalized);
     }
     return normalized;
@@ -336,9 +411,21 @@ function saveAccountsDb(list: StoredCredentialAccount[]): void {
   }
 }
 
+export function getSavedLocalAccounts(): UserAccount[] {
+  const recoveryMap = loadRecoveryKeyMap();
+  return loadAccountsDb()
+    .filter((entry) => {
+      if (entry.email === OWNER_EMAIL && !entry.updatedAt && !recoveryMap[OWNER_EMAIL] && !entry.recoveryKey) {
+        return false;
+      }
+      return true;
+    })
+    .map(({ passwordHash: _p, recoveryKey: _r, usage: _u, callMeName: _c, updatedAt: _t, ...acc }) => acc);
+}
+
 function upsertAccountInDb(
   account: UserAccount,
-  extra?: { passwordHash?: string; usage?: UsageStats; callMeName?: string }
+  extra?: { passwordHash?: string; recoveryKey?: string; usage?: UsageStats; callMeName?: string }
 ): void {
   const db = loadAccountsDb();
   const idx = db.findIndex((a) => a.email === account.email);
@@ -347,6 +434,7 @@ function upsertAccountInDb(
     ...(existing || {}),
     ...account,
     passwordHash: extra?.passwordHash || existing?.passwordHash || '',
+    recoveryKey: extra?.recoveryKey || existing?.recoveryKey,
     usage: extra?.usage ?? existing?.usage ?? { ...DEFAULT_USAGE },
     callMeName: extra?.callMeName !== undefined ? extra.callMeName : existing?.callMeName,
     updatedAt: Date.now(),
@@ -357,6 +445,9 @@ function upsertAccountInDb(
     db.push(merged);
   }
   saveAccountsDb(db);
+  if (merged.recoveryKey) {
+    saveRecoveryKeyForEmail(merged.email, merged.recoveryKey);
+  }
 }
 
 export function loadAccountUsage(email: string): UsageStats {
@@ -418,14 +509,17 @@ export function registerAccount(name: string, email: string, password: string): 
     billingCycle: 'monthly',
     createdAt: Date.now(),
   };
+  const recoveryKey = generateLocalRecoveryKey();
   db.push({
     ...account,
     passwordHash: simpleHash(password),
+    recoveryKey,
     usage: initialUsage,
     callMeName: '',
     updatedAt: Date.now(),
   });
   saveAccountsDb(db);
+  saveRecoveryKeyForEmail(account.email, recoveryKey);
   saveCurrentAccount(account);
   saveUsage(initialUsage);
   return { ok: true, account, usage: initialUsage, callMeName: '' };
@@ -449,7 +543,12 @@ export function loginAccount(email: string, password: string): {
   if (!found || (found.passwordHash !== pwHash && found.passwordHash !== pwTrimmedHash)) {
     return { ok: false, error: 'Incorrect email or password.' };
   }
-  const { passwordHash: _omit, usage, callMeName, updatedAt: _u, ...account } = found;
+  if (!found.recoveryKey) {
+    found.recoveryKey = generateLocalRecoveryKey();
+    saveAccountsDb(db);
+  }
+  saveRecoveryKeyForEmail(found.email, found.recoveryKey);
+  const { passwordHash: _omit, recoveryKey: _rec, usage, callMeName, updatedAt: _u, ...account } = found;
   const restoredUsage = usage ? { ...DEFAULT_USAGE, ...usage } : { ...DEFAULT_USAGE, periodStart: Date.now() };
   saveCurrentAccount(account);
   saveUsage(restoredUsage);
@@ -513,6 +612,7 @@ export async function registerAccountWithSync(
       synced?: boolean;
       error?: string;
       token?: string;
+      recoveryKey?: string;
       account?: UserAccount;
       usage?: UsageStats;
       callMeName?: string;
@@ -523,10 +623,12 @@ export async function registerAccountWithSync(
         return { ok: false, error: data.error || 'Unable to register account.' };
       }
       if (data.token) saveAuthToken(data.token);
+      if (data.recoveryKey) saveRecoveryKeyForEmail(data.account.email, data.recoveryKey);
       const usage = data.usage ? { ...DEFAULT_USAGE, ...data.usage } : { ...DEFAULT_USAGE, periodStart: Date.now() };
       const callMeName = data.callMeName || '';
       upsertAccountInDb(data.account, {
         passwordHash: simpleHash(password),
+        recoveryKey: data.recoveryKey,
         usage,
         callMeName,
       });
@@ -580,6 +682,7 @@ export async function loginAccountWithSync(
       synced?: boolean;
       error?: string;
       token?: string;
+      recoveryKey?: string;
       account?: UserAccount;
       usage?: UsageStats;
       callMeName?: string;
@@ -590,10 +693,12 @@ export async function loginAccountWithSync(
         return { ok: false, error: data.error || 'Incorrect email or password.' };
       }
       if (data.token) saveAuthToken(data.token);
+      if (data.recoveryKey) saveRecoveryKeyForEmail(data.account.email, data.recoveryKey);
       const serverUsage = data.usage ? { ...DEFAULT_USAGE, ...data.usage } : { ...DEFAULT_USAGE, periodStart: Date.now() };
       const callMeName = data.callMeName || '';
       upsertAccountInDb(data.account, {
         passwordHash: simpleHash(password),
+        recoveryKey: data.recoveryKey,
         usage: serverUsage,
         callMeName,
       });
@@ -618,14 +723,16 @@ export async function fetchSyncedAccount(): Promise<AuthSyncResult | null> {
     if (!res.ok) return null;
     const data = (await res.json()) as {
       synced?: boolean;
+      recoveryKey?: string;
       account?: UserAccount;
       usage?: UsageStats;
       callMeName?: string;
     };
     if (!data.synced || !data.account) return null;
+    if (data.recoveryKey) saveRecoveryKeyForEmail(data.account.email, data.recoveryKey);
     const usage = data.usage ? { ...DEFAULT_USAGE, ...data.usage } : { ...DEFAULT_USAGE, periodStart: Date.now() };
     const callMeName = data.callMeName || '';
-    upsertAccountInDb(data.account, { usage, callMeName });
+    upsertAccountInDb(data.account, { recoveryKey: data.recoveryKey, usage, callMeName });
     saveCurrentAccount(data.account);
     saveUsage(usage);
     return {
@@ -639,12 +746,361 @@ export async function fetchSyncedAccount(): Promise<AuthSyncResult | null> {
   }
 }
 
+export async function changePasswordWithSync(
+  email: string,
+  currentPassword: string,
+  newPassword: string
+): Promise<{ ok: boolean; error?: string }> {
+  const cleanEmail = email.trim().toLowerCase() === 'admin' ? OWNER_EMAIL : email.trim().toLowerCase();
+  if (newPassword.length < 4) {
+    return { ok: false, error: 'New password must be at least 4 characters.' };
+  }
+
+  const token = loadAuthToken();
+  if (token) {
+    try {
+      const res = await fetch('/api/auth/change-password', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ currentPassword, newPassword }),
+      });
+      const data = (await res.json()) as { synced?: boolean; ok?: boolean; recoveryKey?: string; error?: string };
+      if (data.synced) {
+        if (!res.ok || data.error) {
+          return { ok: false, error: data.error || 'Could not update password.' };
+        }
+        const db = loadAccountsDb();
+        const idx = db.findIndex((a) => a.email === cleanEmail);
+        if (idx >= 0) {
+          db[idx] = {
+            ...db[idx],
+            passwordHash: simpleHash(newPassword),
+            recoveryKey: data.recoveryKey || db[idx].recoveryKey,
+            updatedAt: Date.now(),
+          };
+          saveAccountsDb(db);
+        }
+        if (data.recoveryKey) saveRecoveryKeyForEmail(cleanEmail, data.recoveryKey);
+        return { ok: true };
+      }
+    } catch {
+      // Fallback to local
+    }
+  }
+
+  const db = loadAccountsDb();
+  const idx = db.findIndex((a) => a.email === cleanEmail);
+  if (idx < 0) return { ok: false, error: 'Account not found.' };
+  const pwHash = simpleHash(currentPassword);
+  const pwTrimHash = simpleHash(currentPassword.trim());
+  if (db[idx].passwordHash !== pwHash && db[idx].passwordHash !== pwTrimHash) {
+    return { ok: false, error: 'Current password is incorrect.' };
+  }
+  const recoveryKey = db[idx].recoveryKey || loadRecoveryKeyForEmail(cleanEmail) || generateLocalRecoveryKey();
+  db[idx] = {
+    ...db[idx],
+    passwordHash: simpleHash(newPassword),
+    recoveryKey,
+    updatedAt: Date.now(),
+  };
+  saveAccountsDb(db);
+  saveRecoveryKeyForEmail(cleanEmail, recoveryKey);
+  return { ok: true };
+}
+
+export async function resetPasswordWithSync(
+  email: string,
+  newPassword: string,
+  proof?: { currentPassword?: string; recoveryKey?: string }
+): Promise<
+  | { ok: true; account: UserAccount; usage: UsageStats; callMeName: string }
+  | { ok: false; error: string }
+> {
+  const rawEmail = email.trim().toLowerCase();
+  const cleanEmail = rawEmail === 'admin' ? OWNER_EMAIL : rawEmail;
+  if (!cleanEmail) {
+    return { ok: false, error: 'Enter your email or username.' };
+  }
+  if (newPassword.length < 4) {
+    return { ok: false, error: 'New password must be at least 4 characters.' };
+  }
+
+  const deviceRecoveryKey = loadRecoveryKeyForEmail(cleanEmail);
+  const suppliedRecoveryKey = proof?.recoveryKey?.trim() || deviceRecoveryKey || undefined;
+  const suppliedCurrentPassword = proof?.currentPassword || undefined;
+
+  const db = loadAccountsDb();
+  const localMatch = db.find((a) => a.email === cleanEmail);
+
+  try {
+    const res = await fetch('/api/auth/reset-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: cleanEmail,
+        newPassword,
+        currentPassword: suppliedCurrentPassword,
+        recoveryKey: suppliedRecoveryKey,
+      }),
+    });
+    const data = (await res.json()) as {
+      synced?: boolean;
+      error?: string;
+      token?: string;
+      recoveryKey?: string;
+      account?: UserAccount;
+      usage?: UsageStats;
+      callMeName?: string;
+    };
+
+    if (data.synced) {
+      if (res.status === 404 && localMatch) {
+        // Fall through to local DB reset if this account only existed locally
+      } else if (!res.ok || data.error || !data.account) {
+        return { ok: false, error: data.error || 'Could not reset password.' };
+      } else {
+        if (data.token) saveAuthToken(data.token);
+        if (data.recoveryKey) saveRecoveryKeyForEmail(data.account.email, data.recoveryKey);
+        const usage = data.usage ? { ...DEFAULT_USAGE, ...data.usage } : { ...DEFAULT_USAGE, periodStart: Date.now() };
+        const callMeName = data.callMeName || '';
+        upsertAccountInDb(data.account, {
+          passwordHash: simpleHash(newPassword),
+          recoveryKey: data.recoveryKey,
+          usage,
+          callMeName,
+        });
+        saveCurrentAccount(data.account);
+        saveUsage(usage);
+        return { ok: true, account: data.account, usage, callMeName };
+      }
+    }
+  } catch {
+    // Fallback to local DB
+  }
+
+  if (!localMatch) {
+    return { ok: false, error: 'No account found for that email on this server.' };
+  }
+  const hasValidCurrent =
+    Boolean(suppliedCurrentPassword) &&
+    (localMatch.passwordHash === simpleHash(suppliedCurrentPassword!) ||
+      localMatch.passwordHash === simpleHash(suppliedCurrentPassword!.trim()));
+  const hasValidRecovery =
+    Boolean(suppliedRecoveryKey) &&
+    (localMatch.recoveryKey === suppliedRecoveryKey || deviceRecoveryKey === suppliedRecoveryKey);
+  const isLocalLegacyOwner = !localMatch.recoveryKey && localMatch.email !== OWNER_EMAIL;
+
+  if (!hasValidCurrent && !hasValidRecovery && !isLocalLegacyOwner) {
+    return { ok: false, error: 'Enter your current password or your account recovery key to reset.' };
+  }
+
+  const nextRecovery = localMatch.recoveryKey || generateLocalRecoveryKey();
+  const idx = db.findIndex((a) => a.email === cleanEmail);
+  db[idx] = {
+    ...localMatch,
+    passwordHash: simpleHash(newPassword),
+    recoveryKey: nextRecovery,
+    updatedAt: Date.now(),
+  };
+  saveAccountsDb(db);
+  saveRecoveryKeyForEmail(cleanEmail, nextRecovery);
+  const { passwordHash: _omit, recoveryKey: _rec, usage, callMeName, updatedAt: _u, ...account } = db[idx];
+  const restoredUsage = usage ? { ...DEFAULT_USAGE, ...usage } : { ...DEFAULT_USAGE, periodStart: Date.now() };
+  saveCurrentAccount(account);
+  saveUsage(restoredUsage);
+  return { ok: true, account, usage: restoredUsage, callMeName: callMeName || '' };
+}
+
+export async function requestPasswordResetEmail(email: string): Promise<{
+  ok: boolean;
+  sent: boolean;
+  message?: string;
+  error?: string;
+  emailNotConfigured?: boolean;
+}> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail) {
+    return { ok: false, sent: false, error: 'Enter your email address.' };
+  }
+  try {
+    const res = await fetch('/api/auth/request-password-reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: cleanEmail }),
+    });
+    const rawText = await res.text();
+    type RequestResetPayload = {
+      synced?: boolean;
+      sent?: boolean;
+      message?: string;
+      error?: string;
+      emailNotConfigured?: boolean;
+    };
+    let data: RequestResetPayload | null = null;
+    if (rawText) {
+      try {
+        data = JSON.parse(rawText) as RequestResetPayload;
+      } catch {
+        data = null;
+      }
+    }
+
+    if (!data || typeof data !== 'object') {
+      return {
+        ok: false,
+        sent: false,
+        error:
+          'Could not send the reset link because this site needs its latest server or Cloudflare build deployed.',
+      };
+    }
+
+    if (!data.synced) {
+      return {
+        ok: false,
+        sent: false,
+        emailNotConfigured: true,
+        error: 'Cloud account sync is not connected on this server yet.',
+      };
+    }
+    if (!data.sent) {
+      return {
+        ok: false,
+        sent: false,
+        emailNotConfigured: Boolean(data.emailNotConfigured),
+        error: data.error || 'Could not send reset email.',
+      };
+    }
+    return {
+      ok: true,
+      sent: true,
+      message: data.message || 'If an account exists for that email, we sent a password reset link.',
+    };
+  } catch {
+    return {
+      ok: false,
+      sent: false,
+      error: 'Could not reach the server to send the reset link. Check your connection and try again.',
+    };
+  }
+}
+
+export async function verifyPasswordResetTokenWithSync(token: string): Promise<{
+  valid: boolean;
+  maskedEmail?: string;
+  error?: string;
+}> {
+  const clean = token.trim();
+  if (!clean) {
+    return { valid: false, error: 'Missing password reset token.' };
+  }
+  try {
+    const res = await fetch(`/api/auth/verify-reset-token?token=${encodeURIComponent(clean)}`);
+    const data = (await res.json()) as {
+      synced?: boolean;
+      valid?: boolean;
+      maskedEmail?: string;
+      error?: string;
+    };
+    if (!data.synced) {
+      return { valid: false, error: 'Password reset link verification is unavailable offline.' };
+    }
+    if (!res.ok || !data.valid) {
+      return { valid: false, error: data.error || 'This reset link is invalid or has expired.' };
+    }
+    return { valid: true, maskedEmail: data.maskedEmail };
+  } catch {
+    return { valid: false, error: 'Could not verify reset link. Check your connection and try again.' };
+  }
+}
+
+export async function confirmPasswordResetWithSync(
+  token: string,
+  newPassword: string
+): Promise<
+  | { ok: true; account: UserAccount; usage: UsageStats; callMeName: string }
+  | { ok: false; error: string }
+> {
+  if (newPassword.length < 4) {
+    return { ok: false, error: 'New password must be at least 4 characters.' };
+  }
+  try {
+    const res = await fetch('/api/auth/confirm-password-reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: token.trim(), newPassword }),
+    });
+    const data = (await res.json()) as {
+      synced?: boolean;
+      error?: string;
+      token?: string;
+      recoveryKey?: string;
+      account?: UserAccount;
+      usage?: UsageStats;
+      callMeName?: string;
+    };
+    if (!data.synced) {
+      return { ok: false, error: 'Cannot reach the server to complete password reset.' };
+    }
+    if (!res.ok || data.error || !data.account) {
+      return { ok: false, error: data.error || 'This reset link is invalid or has expired.' };
+    }
+    if (data.token) saveAuthToken(data.token);
+    if (data.recoveryKey) saveRecoveryKeyForEmail(data.account.email, data.recoveryKey);
+    const usage = data.usage ? { ...DEFAULT_USAGE, ...data.usage } : { ...DEFAULT_USAGE, periodStart: Date.now() };
+    const callMeName = data.callMeName || '';
+    upsertAccountInDb(data.account, {
+      passwordHash: simpleHash(newPassword),
+      recoveryKey: data.recoveryKey,
+      usage,
+      callMeName,
+    });
+    saveCurrentAccount(data.account);
+    saveUsage(usage);
+    return { ok: true, account: data.account, usage, callMeName };
+  } catch {
+    return { ok: false, error: 'Network error while updating your password.' };
+  }
+}
+
+export async function rotateRecoveryKeyWithSync(email: string): Promise<string | null> {
+  const cleanEmail = email.trim().toLowerCase() === 'admin' ? OWNER_EMAIL : email.trim().toLowerCase();
+  const token = loadAuthToken();
+  if (token) {
+    try {
+      const res = await fetch('/api/auth/recovery-key/rotate', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = (await res.json()) as { synced?: boolean; recoveryKey?: string };
+      if (data.synced && res.ok && data.recoveryKey) {
+        saveRecoveryKeyForEmail(cleanEmail, data.recoveryKey);
+        return data.recoveryKey;
+      }
+    } catch {
+      // Fallback
+    }
+  }
+  const nextKey = generateLocalRecoveryKey();
+  const db = loadAccountsDb();
+  const idx = db.findIndex((a) => a.email === cleanEmail);
+  if (idx >= 0) {
+    db[idx] = { ...db[idx], recoveryKey: nextKey, updatedAt: Date.now() };
+    saveAccountsDb(db);
+  }
+  saveRecoveryKeyForEmail(cleanEmail, nextKey);
+  return nextKey;
+}
+
 export async function pushAccountSync(patch: {
   name?: string;
   callMeName?: string;
   plan?: SubscriptionPlanId;
   billingCycle?: 'monthly' | 'annual';
   usage?: UsageStats;
+  usageDelta?: TokenUsage;
   resetUsage?: boolean;
 }): Promise<AuthSyncResult | null> {
   const token = loadAuthToken();
@@ -680,6 +1136,154 @@ export async function pushAccountSync(patch: {
   } catch {
     return null;
   }
+}
+
+function toManagedUser(entry: StoredCredentialAccount): AdminManagedUser {
+  const { passwordHash: _omit, recoveryKey: _rec, usage, callMeName, updatedAt, ...account } = entry;
+  return {
+    account,
+    usage: usage ? { ...DEFAULT_USAGE, ...usage } : { ...DEFAULT_USAGE },
+    callMeName: callMeName || '',
+    updatedAt,
+  };
+}
+
+export async function fetchAdminUsers(): Promise<{
+  synced: boolean;
+  users: AdminManagedUser[];
+  error?: string;
+}> {
+  const token = loadAuthToken();
+  if (token) {
+    try {
+      const res = await fetch('/api/admin/users', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = (await res.json()) as {
+        synced?: boolean;
+        users?: AdminManagedUser[];
+        error?: string;
+      };
+      if (data.synced) {
+        if (!res.ok) {
+          return { synced: true, users: [], error: data.error || 'Access denied.' };
+        }
+        const users = Array.isArray(data.users) ? data.users : [];
+        return { synced: true, users };
+      }
+    } catch {
+      // Fallback to local accounts DB
+    }
+  }
+  const localUsers = loadAccountsDb().map(toManagedUser);
+  return { synced: false, users: localUsers };
+}
+
+export async function updateAdminUser(payload: {
+  email: string;
+  role?: UserRole;
+  plan?: SubscriptionPlanId;
+  billingCycle?: 'monthly' | 'annual';
+  customTokenLimit?: number | null;
+  totalTokens?: number;
+  newPassword?: string;
+}): Promise<{
+  ok: boolean;
+  synced: boolean;
+  user?: AdminManagedUser;
+  error?: string;
+}> {
+  const cleanEmail = payload.email.trim().toLowerCase();
+  const token = loadAuthToken();
+
+  if (token) {
+    try {
+      const res = await fetch('/api/admin/users/update', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ ...payload, email: cleanEmail }),
+      });
+      const data = (await res.json()) as {
+        synced?: boolean;
+        user?: AdminManagedUser;
+        error?: string;
+      };
+      if (data.synced) {
+        if (!res.ok || !data.user) {
+          return { ok: false, synced: true, error: data.error || 'Failed to update user.' };
+        }
+        upsertAccountInDb(data.user.account, {
+          usage: data.user.usage,
+          callMeName: data.user.callMeName,
+        });
+        const current = loadCurrentAccount();
+        if (current && current.email === data.user.account.email) {
+          saveCurrentAccount(data.user.account);
+          saveUsage(data.user.usage);
+        }
+        return { ok: true, synced: true, user: data.user };
+      }
+    } catch {
+      // Fallback to local DB when offline
+    }
+  }
+
+  const db = loadAccountsDb();
+  const idx = db.findIndex((a) => a.email === cleanEmail);
+  if (idx < 0) {
+    return { ok: false, synced: false, error: 'Account not found.' };
+  }
+  const existing = db[idx];
+  const nextRole: UserRole =
+    cleanEmail === OWNER_EMAIL ? 'admin' : payload.role || existing.role || 'user';
+  const nextPlan: SubscriptionPlanId = payload.plan || existing.plan;
+  const nextBilling: 'monthly' | 'annual' = payload.billingCycle || existing.billingCycle;
+  const nextLimit =
+    payload.customTokenLimit === undefined
+      ? existing.customTokenLimit ?? null
+      : payload.customTokenLimit === null
+        ? null
+        : Math.max(0, Math.floor(payload.customTokenLimit));
+
+  const currentUsage = existing.usage ? { ...DEFAULT_USAGE, ...existing.usage } : { ...DEFAULT_USAGE };
+  const nextUsage: UsageStats =
+    typeof payload.totalTokens === 'number' && Number.isFinite(payload.totalTokens)
+      ? {
+          ...currentUsage,
+          totalInputTokens: Math.max(0, Math.floor(payload.totalTokens)),
+          totalOutputTokens: 0,
+          totalTokens: Math.max(0, Math.floor(payload.totalTokens)),
+        }
+      : currentUsage;
+
+  const nextPasswordHash =
+    payload.newPassword && payload.newPassword.length >= 4
+      ? simpleHash(payload.newPassword)
+      : existing.passwordHash;
+
+  const updatedEntry: StoredCredentialAccount = {
+    ...existing,
+    role: nextRole,
+    plan: nextPlan,
+    billingCycle: nextBilling,
+    customTokenLimit: nextLimit,
+    passwordHash: nextPasswordHash,
+    usage: nextUsage,
+    updatedAt: Date.now(),
+  };
+  db[idx] = updatedEntry;
+  saveAccountsDb(db);
+
+  const managed = toManagedUser(updatedEntry);
+  const current = loadCurrentAccount();
+  if (current && current.email === cleanEmail) {
+    saveCurrentAccount(managed.account);
+    saveUsage(managed.usage);
+  }
+  return { ok: true, synced: false, user: managed };
 }
 
 export function exportConversationToMarkdown(conv: Conversation): string {

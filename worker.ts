@@ -3,12 +3,23 @@ import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 interface KvNamespaceLike {
   get: (key: string) => Promise<string | null>;
   put: (key: string, value: string) => Promise<void>;
+  list?: (options?: { prefix?: string; limit?: number; cursor?: string }) => Promise<{
+    keys: Array<{ name: string }>;
+    list_complete: boolean;
+    cursor?: string;
+  }>;
 }
 
 interface Env {
   GEMINI_API_KEY?: string;
   DESKTOP_EXE_URL?: string;
   AUTH_SECRET?: string;
+  APP_URL?: string;
+  RESEND_API_KEY?: string;
+  SENDGRID_API_KEY?: string;
+  BREVO_API_KEY?: string;
+  EMAIL_FROM?: string;
+  ADMIN_RESET_EMAIL?: string;
   EASYAI_KV?: KvNamespaceLike;
   ASSETS?: {
     fetch: (request: Request) => Promise<Response>;
@@ -248,19 +259,30 @@ interface SyncedUsage {
   periodStart: number;
 }
 
+type SyncUserRole = 'user' | 'support' | 'admin' | 'co_founder';
+
 interface StoredSyncAccount {
   id: string;
   name: string;
   email: string;
-  role: 'admin' | 'user';
+  role: SyncUserRole;
   plan: 'free' | 'pro' | 'max';
   billingCycle: 'monthly' | 'annual';
+  customTokenLimit?: number | null;
   createdAt: number;
   updatedAt: number;
   callMeName?: string;
   passwordHash: string;
+  recoveryKey?: string;
+  resetNonce?: string;
+  resetExpiresAt?: number;
+  lastResetEmailAt?: number;
   usage: SyncedUsage;
 }
+
+const OWNER_EMAIL = 'admin@easyai.app';
+const ALLOWED_ROLES: SyncUserRole[] = ['user', 'support', 'admin', 'co_founder'];
+const ALLOWED_PLANS: Array<'free' | 'pro' | 'max'> = ['free', 'pro', 'max'];
 
 function emptyUsage(): SyncedUsage {
   return {
@@ -290,6 +312,22 @@ function mergeUsageStats(existing: SyncedUsage, incoming?: Partial<SyncedUsage>,
     totalTokens,
     messagesCount: Math.max(existing.messagesCount || 0, Number(incoming.messagesCount) || 0),
     periodStart: existing.periodStart || Number(incoming.periodStart) || Date.now(),
+  };
+}
+
+function applyUsageDelta(
+  existing: SyncedUsage,
+  delta?: { inputTokens?: number; outputTokens?: number; totalTokens?: number }
+): SyncedUsage {
+  const inTok = Math.max(0, Number(delta?.inputTokens) || 0);
+  const outTok = Math.max(0, Number(delta?.outputTokens) || 0);
+  const totTok = Math.max(inTok + outTok, Number(delta?.totalTokens) || 0);
+  return {
+    totalInputTokens: (existing.totalInputTokens || 0) + inTok,
+    totalOutputTokens: (existing.totalOutputTokens || 0) + outTok,
+    totalTokens: (existing.totalTokens || 0) + totTok,
+    messagesCount: (existing.messagesCount || 0) + 1,
+    periodStart: existing.periodStart || Date.now(),
   };
 }
 
@@ -358,8 +396,38 @@ async function verifySessionToken(token: string, secret: string): Promise<string
   }
 }
 
+function generateRecoveryKey(): string {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function generateRandomHex(byteLength: number): string {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function safeEqualStr(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 function stripPassword(acc: StoredSyncAccount) {
-  const { passwordHash: _omit, usage, callMeName, ...account } = acc;
+  const {
+    passwordHash: _omit,
+    recoveryKey: _omitRecovery,
+    resetNonce: _omitNonce,
+    resetExpiresAt: _omitExp,
+    lastResetEmailAt: _omitLastEmail,
+    usage,
+    callMeName,
+    ...account
+  } = acc;
   return {
     account,
     usage: usage || emptyUsage(),
@@ -367,26 +435,329 @@ function stripPassword(acc: StoredSyncAccount) {
   };
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function maskEmailAddress(email: string): string {
+  const atIdx = email.indexOf('@');
+  if (atIdx <= 1) return email;
+  const local = email.slice(0, atIdx);
+  const domain = email.slice(atIdx);
+  const visible = local.slice(0, Math.min(2, local.length));
+  return `${visible}***${domain}`;
+}
+
+async function signPasswordResetToken(
+  email: string,
+  nonce: string,
+  passwordHash: string,
+  exp: number,
+  secret: string
+): Promise<string> {
+  const pwdFp = (await sha256Hex(passwordHash)).slice(0, 16);
+  const payload = JSON.stringify({ purpose: 'pw_reset', email, nonce, pwdFp, exp });
+  const payloadB64 = toBase64Url(new TextEncoder().encode(payload));
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payloadB64));
+  return `${payloadB64}.${toBase64Url(new Uint8Array(sig))}`;
+}
+
+async function verifyPasswordResetToken(
+  token: string,
+  secret: string
+): Promise<{ email: string; nonce: string; pwdFp: string; exp: number } | null> {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  try {
+    const key = await crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['verify']
+    );
+    const ok = await crypto.subtle.verify(
+      'HMAC',
+      key,
+      fromBase64Url(sigB64),
+      new TextEncoder().encode(payloadB64)
+    );
+    if (!ok) return null;
+    const parsed = JSON.parse(new TextDecoder().decode(fromBase64Url(payloadB64))) as {
+      purpose?: string;
+      email?: string;
+      nonce?: string;
+      pwdFp?: string;
+      exp?: number;
+    };
+    if (
+      parsed.purpose !== 'pw_reset' ||
+      typeof parsed.email !== 'string' ||
+      typeof parsed.nonce !== 'string' ||
+      typeof parsed.pwdFp !== 'string' ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp <= Date.now()
+    ) {
+      return null;
+    }
+    return { email: parsed.email, nonce: parsed.nonce, pwdFp: parsed.pwdFp, exp: parsed.exp };
+  } catch {
+    return null;
+  }
+}
+
+function isEmailDeliveryConfigured(env: Env): boolean {
+  return Boolean(
+    (env.RESEND_API_KEY || '').trim() ||
+      (env.SENDGRID_API_KEY || '').trim() ||
+      (env.BREVO_API_KEY || '').trim()
+  );
+}
+
+function resolveTrustedOrigin(requestUrl: URL, env: Env): string {
+  const configured = (env.APP_URL || '').trim();
+  if (configured && configured !== 'MY_APP_URL') {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.origin;
+      }
+    } catch {
+      // Fall through
+    }
+  }
+  return requestUrl.origin;
+}
+
+function parseFromAddress(rawFrom: string): { name: string; email: string } {
+  const m = /^(.+?)\s*<([^>]+)>$/.exec(rawFrom.trim());
+  if (m) {
+    return { name: m[1].trim().replace(/^"|"$/g, ''), email: m[2].trim() };
+  }
+  return { name: 'EasyAI', email: rawFrom.trim() };
+}
+
+async function sendPasswordResetEmail(
+  env: Env,
+  toEmail: string,
+  userName: string,
+  resetUrl: string
+): Promise<void> {
+  const safeName = escapeHtml(userName || 'there');
+  const subject = 'Reset your EasyAI password';
+  const text = `Hi ${userName || 'there'},\n\nWe received a request to reset your EasyAI password.\nOpen the link below within 30 minutes to choose a new password:\n\n${resetUrl}\n\nIf you didn't request this, you can safely ignore this email.`;
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; color: #1A1917; background: #FAF9F5; border-radius: 12px;">
+      <h2 style="margin: 0 0 12px; font-size: 20px;">Reset your EasyAI password</h2>
+      <p style="margin: 0 0 16px; font-size: 14px; line-height: 1.5; color: #4A4741;">
+        Hi ${safeName}, we received a request to reset the password for your EasyAI account. Click the button below within 30 minutes to set a new password.
+      </p>
+      <p style="margin: 0 0 20px;">
+        <a href="${escapeHtml(resetUrl)}" style="display: inline-block; padding: 11px 20px; border-radius: 10px; background: #2563EB; color: #FFFFFF; text-decoration: none; font-size: 14px; font-weight: 600;">
+          Reset Password
+        </a>
+      </p>
+      <p style="margin: 0 0 8px; font-size: 12px; color: #6E6A63;">
+        Or copy and paste this link into your browser:
+      </p>
+      <p style="margin: 0 0 16px; font-size: 12px; word-break: break-all; color: #2563EB;">
+        ${escapeHtml(resetUrl)}
+      </p>
+      <p style="margin: 0; font-size: 12px; color: #8E887E;">
+        If you did not request a password reset, you can safely ignore this email.
+      </p>
+    </div>
+  `.trim();
+
+  const resendKey = (env.RESEND_API_KEY || '').trim();
+  if (resendKey) {
+    const from = (env.EMAIL_FROM || '').trim() || 'EasyAI <onboarding@resend.dev>';
+    const resp = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${resendKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ from, to: [toEmail], subject, html, text }),
+    });
+    if (!resp.ok) {
+      const detail = await resp.text().catch(() => '');
+      throw new Error(`Resend error (${resp.status}): ${detail}`);
+    }
+    return;
+  }
+
+  const sendgridKey = (env.SENDGRID_API_KEY || '').trim();
+  if (sendgridKey) {
+    const fromParsed = parseFromAddress((env.EMAIL_FROM || '').trim() || 'EasyAI <no-reply@easyai.app>');
+    const resp = await fetch('https://api.sendgrid.com/v3/mail/send', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${sendgridKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        personalizations: [{ to: [{ email: toEmail }] }],
+        from: fromParsed,
+        subject,
+        content: [
+          { type: 'text/plain', value: text },
+          { type: 'text/html', value: html },
+        ],
+      }),
+    });
+    if (!resp.ok) {
+      const detail = await resp.text().catch(() => '');
+      throw new Error(`SendGrid error (${resp.status}): ${detail}`);
+    }
+    return;
+  }
+
+  const brevoKey = (env.BREVO_API_KEY || '').trim();
+  if (brevoKey) {
+    const fromParsed = parseFromAddress((env.EMAIL_FROM || '').trim() || 'EasyAI <no-reply@easyai.app>');
+    const resp = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: {
+        'api-key': brevoKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        sender: fromParsed,
+        to: [{ email: toEmail, name: userName || toEmail }],
+        subject,
+        htmlContent: html,
+        textContent: text,
+      }),
+    });
+    if (!resp.ok) {
+      const detail = await resp.text().catch(() => '');
+      throw new Error(`Brevo error (${resp.status}): ${detail}`);
+    }
+    return;
+  }
+
+  throw new Error('No email delivery provider is configured.');
+}
+
 async function ensureAdminInKv(kv: KvNamespaceLike): Promise<StoredSyncAccount> {
-  const raw = await kv.get('acc:admin@easyai.app');
+  const raw = await kv.get(`acc:${OWNER_EMAIL}`);
   if (raw) {
-    return JSON.parse(raw) as StoredSyncAccount;
+    const parsed = JSON.parse(raw) as StoredSyncAccount;
+    if (!parsed.recoveryKey) {
+      parsed.recoveryKey = generateRecoveryKey();
+      await kv.put(`acc:${OWNER_EMAIL}`, JSON.stringify(parsed));
+    }
+    return parsed;
   }
   const admin: StoredSyncAccount = {
     id: 'usr_admin',
     name: 'EasyAI Admin',
-    email: 'admin@easyai.app',
+    email: OWNER_EMAIL,
     role: 'admin',
     plan: 'max',
     billingCycle: 'monthly',
+    customTokenLimit: null,
     createdAt: 1735689600000,
     updatedAt: Date.now(),
     callMeName: '',
     passwordHash: await sha256Hex('EasyAI-Admin!26'),
+    recoveryKey: generateRecoveryKey(),
     usage: emptyUsage(),
   };
-  await kv.put('acc:admin@easyai.app', JSON.stringify(admin));
+  await kv.put(`acc:${OWNER_EMAIL}`, JSON.stringify(admin));
   return admin;
+}
+
+async function ensureRecoveryKeyInKv(
+  kv: KvNamespaceLike,
+  acc: StoredSyncAccount
+): Promise<string> {
+  if (!acc.recoveryKey) {
+    acc.recoveryKey = generateRecoveryKey();
+    await kv.put(`acc:${acc.email}`, JSON.stringify(acc));
+  }
+  return acc.recoveryKey;
+}
+
+async function recordAccountInIndex(kv: KvNamespaceLike, email: string): Promise<void> {
+  try {
+    const raw = await kv.get('acc_index');
+    const parsed = raw ? JSON.parse(raw) : [];
+    const set = new Set<string>(Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : []);
+    set.add(OWNER_EMAIL);
+    set.add(email);
+    await kv.put('acc_index', JSON.stringify(Array.from(set)));
+  } catch {
+    // Ignore index errors
+  }
+}
+
+async function listAllAccountsInKv(kv: KvNamespaceLike): Promise<StoredSyncAccount[]> {
+  await ensureAdminInKv(kv);
+  const keySet = new Set<string>([`acc:${OWNER_EMAIL}`]);
+
+  try {
+    const indexRaw = await kv.get('acc_index');
+    const parsed = indexRaw ? JSON.parse(indexRaw) : [];
+    if (Array.isArray(parsed)) {
+      for (const email of parsed) {
+        if (typeof email === 'string' && email.trim()) {
+          keySet.add(`acc:${email.trim().toLowerCase()}`);
+        }
+      }
+    }
+  } catch {
+    // Ignore index parse errors
+  }
+
+  if (typeof kv.list === 'function') {
+    try {
+      let cursor: string | undefined;
+      for (let page = 0; page < 10; page++) {
+        const res = await kv.list({ prefix: 'acc:', cursor });
+        for (const k of res.keys || []) {
+          if (k.name) keySet.add(k.name);
+        }
+        if (res.list_complete || !res.cursor) break;
+        cursor = res.cursor;
+      }
+    } catch {
+      // Fallback to acc_index keys only
+    }
+  }
+
+  const fetched = await Promise.all(
+    Array.from(keySet).map(async (key) => {
+      try {
+        const raw = await kv.get(key);
+        return raw ? (JSON.parse(raw) as StoredSyncAccount) : null;
+      } catch {
+        return null;
+      }
+    })
+  );
+
+  return fetched
+    .filter((acc): acc is StoredSyncAccount => Boolean(acc && acc.email))
+    .sort((a, b) => {
+      if (a.email === OWNER_EMAIL) return -1;
+      if (b.email === OWNER_EMAIL) return 1;
+      return (b.createdAt || 0) - (a.createdAt || 0);
+    });
 }
 
 export default {
@@ -436,6 +807,7 @@ export default {
             );
           }
           const now = Date.now();
+          const recoveryKey = generateRecoveryKey();
           const acc: StoredSyncAccount = {
             id: `usr_${now}`,
             name: cleanName,
@@ -447,11 +819,13 @@ export default {
             updatedAt: now,
             callMeName: String(body.callMeName || '').trim(),
             passwordHash: await sha256Hex(password),
+            recoveryKey,
             usage: mergeUsageStats(emptyUsage(), body.usage),
           };
           await kv.put(`acc:${cleanEmail}`, JSON.stringify(acc));
+          await recordAccountInIndex(kv, cleanEmail);
           const token = await signSessionToken(cleanEmail, authSecret);
-          return Response.json({ synced: true, token, ...stripPassword(acc) });
+          return Response.json({ synced: true, token, recoveryKey, ...stripPassword(acc) });
         } catch {
           return Response.json({ synced: true, error: 'Invalid registration payload.' }, { status: 400 });
         }
@@ -497,19 +871,264 @@ export default {
               updatedAt: now,
               callMeName: String(body.localMigration.callMeName || '').trim(),
               passwordHash: pwHash,
+              recoveryKey: generateRecoveryKey(),
               usage: mergeUsageStats(emptyUsage(), body.localMigration.usage),
             };
             await kv.put(`acc:${cleanEmail}`, JSON.stringify(acc));
+            await recordAccountInIndex(kv, cleanEmail);
           }
 
           if (!acc || (acc.passwordHash !== pwHash && acc.passwordHash !== pwTrimHash)) {
             return Response.json({ synced: true, error: 'Incorrect email or password.' }, { status: 401 });
           }
 
+          const recoveryKey = await ensureRecoveryKeyInKv(kv, acc);
           const token = await signSessionToken(cleanEmail, authSecret);
-          return Response.json({ synced: true, token, ...stripPassword(acc) });
+          return Response.json({ synced: true, token, recoveryKey, ...stripPassword(acc) });
         } catch {
           return Response.json({ synced: true, error: 'Invalid login payload.' }, { status: 400 });
+        }
+      }
+
+      if (url.pathname === '/api/auth/reset-password' && request.method === 'POST') {
+        try {
+          const body = (await request.json()) as {
+            email?: string;
+            newPassword?: string;
+            currentPassword?: string;
+            recoveryKey?: string;
+          };
+          const rawEmail = String(body.email || '').trim().toLowerCase();
+          const cleanEmail = rawEmail === 'admin' ? OWNER_EMAIL : rawEmail;
+          const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+          if (!cleanEmail) {
+            return Response.json({ synced: true, error: 'Email or username is required.' }, { status: 400 });
+          }
+          if (newPassword.length < 4 || newPassword.length > 128) {
+            return Response.json(
+              { synced: true, error: 'New password must be 4 to 128 characters.' },
+              { status: 400 }
+            );
+          }
+
+          const acc =
+            cleanEmail === OWNER_EMAIL
+              ? await ensureAdminInKv(kv)
+              : await kv
+                  .get(`acc:${cleanEmail}`)
+                  .then((r) => (r ? (JSON.parse(r) as StoredSyncAccount) : null));
+          if (!acc) {
+            return Response.json({ synced: true, error: 'No account found for that email.' }, { status: 404 });
+          }
+
+          const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+          const suppliedKey = typeof body.recoveryKey === 'string' ? body.recoveryKey.trim() : '';
+          const hasValidCurrent =
+            Boolean(currentPassword) &&
+            (acc.passwordHash === (await sha256Hex(currentPassword)) ||
+              acc.passwordHash === (await sha256Hex(currentPassword.trim())));
+          const hasValidRecovery =
+            Boolean(suppliedKey) && Boolean(acc.recoveryKey) && safeEqualStr(suppliedKey, acc.recoveryKey || '');
+
+          if (!hasValidCurrent && !hasValidRecovery) {
+            return Response.json(
+              {
+                synced: true,
+                error: 'Enter your current password or valid recovery key to reset this password.',
+              },
+              { status: 401 }
+            );
+          }
+
+          const recoveryKey = await ensureRecoveryKeyInKv(kv, acc);
+          const updated: StoredSyncAccount = {
+            ...acc,
+            passwordHash: await sha256Hex(newPassword),
+            recoveryKey,
+            resetNonce: undefined,
+            resetExpiresAt: undefined,
+            updatedAt: Date.now(),
+          };
+          await kv.put(`acc:${cleanEmail}`, JSON.stringify(updated));
+          await recordAccountInIndex(kv, cleanEmail);
+          const token = await signSessionToken(cleanEmail, authSecret);
+          return Response.json({ synced: true, token, recoveryKey, ...stripPassword(updated) });
+        } catch {
+          return Response.json({ synced: true, error: 'Invalid password reset payload.' }, { status: 400 });
+        }
+      }
+
+      if (url.pathname === '/api/auth/request-password-reset' && request.method === 'POST') {
+        if (!isEmailDeliveryConfigured(env)) {
+          return Response.json(
+            {
+              synced: true,
+              sent: false,
+              emailNotConfigured: true,
+              error:
+                'Email sending is not enabled on this server yet. Add RESEND_API_KEY (or SENDGRID_API_KEY / BREVO_API_KEY) in Cloudflare Secrets so reset links can be delivered to your inbox.',
+            },
+            { status: 200 }
+          );
+        }
+        try {
+          const body = (await request.json().catch(() => ({}))) as { email?: string };
+          const rawEmail = String(body.email || '').trim().toLowerCase();
+          const cleanEmail = rawEmail === 'admin' ? OWNER_EMAIL : rawEmail;
+          if (!cleanEmail || cleanEmail.length > 254) {
+            return Response.json({ synced: true, sent: false, error: 'Enter a valid email address.' }, { status: 400 });
+          }
+
+          const acc =
+            cleanEmail === OWNER_EMAIL
+              ? await ensureAdminInKv(kv)
+              : await kv
+                  .get(`acc:${cleanEmail}`)
+                  .then((r) => (r ? (JSON.parse(r) as StoredSyncAccount) : null));
+          const recipientEmail =
+            cleanEmail === OWNER_EMAIL ? (env.ADMIN_RESET_EMAIL || '').trim() : acc?.email || '';
+
+          if (acc && recipientEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
+            const now = Date.now();
+            if (!acc.lastResetEmailAt || now - acc.lastResetEmailAt > 30_000) {
+              const nonce = generateRandomHex(16);
+              const exp = now + 30 * 60 * 1000;
+              const resetToken = await signPasswordResetToken(
+                cleanEmail,
+                nonce,
+                acc.passwordHash,
+                exp,
+                authSecret
+              );
+              const resetUrl = `${resolveTrustedOrigin(url, env)}/?reset_token=${encodeURIComponent(resetToken)}`;
+              try {
+                await sendPasswordResetEmail(env, recipientEmail, acc.name, resetUrl);
+                await kv.put(
+                  `acc:${cleanEmail}`,
+                  JSON.stringify({
+                    ...acc,
+                    resetNonce: nonce,
+                    resetExpiresAt: exp,
+                    lastResetEmailAt: now,
+                  })
+                );
+              } catch (err) {
+                console.error('Worker failed to send password reset email:', err);
+                return Response.json(
+                  {
+                    synced: true,
+                    sent: false,
+                    error: 'Could not send reset email. Check your email provider settings and try again.',
+                  },
+                  { status: 502 }
+                );
+              }
+            }
+          }
+
+          return Response.json({
+            synced: true,
+            sent: true,
+            message: 'If an account exists for that email, we sent a password reset link.',
+          });
+        } catch {
+          return Response.json({ synced: true, sent: false, error: 'Invalid request payload.' }, { status: 400 });
+        }
+      }
+
+      if (url.pathname === '/api/auth/verify-reset-token' && request.method === 'GET') {
+        const token = String(url.searchParams.get('token') || '').trim();
+        const parsed = await verifyPasswordResetToken(token, authSecret);
+        if (!parsed) {
+          return Response.json(
+            { synced: true, valid: false, error: 'This reset link is invalid or has expired.' },
+            { status: 400 }
+          );
+        }
+        const acc =
+          parsed.email === OWNER_EMAIL
+            ? await ensureAdminInKv(kv)
+            : await kv
+                .get(`acc:${parsed.email}`)
+                .then((r) => (r ? (JSON.parse(r) as StoredSyncAccount) : null));
+        const pwdFp = acc ? (await sha256Hex(acc.passwordHash)).slice(0, 16) : '';
+        if (
+          !acc ||
+          !acc.resetNonce ||
+          !acc.resetExpiresAt ||
+          acc.resetExpiresAt <= Date.now() ||
+          !safeEqualStr(acc.resetNonce, parsed.nonce) ||
+          !safeEqualStr(pwdFp, parsed.pwdFp)
+        ) {
+          return Response.json(
+            { synced: true, valid: false, error: 'This reset link is invalid or has already been used.' },
+            { status: 400 }
+          );
+        }
+        return Response.json({ synced: true, valid: true, maskedEmail: maskEmailAddress(acc.email) });
+      }
+
+      if (url.pathname === '/api/auth/confirm-password-reset' && request.method === 'POST') {
+        try {
+          const body = (await request.json().catch(() => ({}))) as {
+            token?: string;
+            newPassword?: string;
+          };
+          const token = typeof body.token === 'string' ? body.token.trim() : '';
+          const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+          if (newPassword.length < 4 || newPassword.length > 128) {
+            return Response.json(
+              { synced: true, error: 'New password must be 4 to 128 characters.' },
+              { status: 400 }
+            );
+          }
+          const parsed = await verifyPasswordResetToken(token, authSecret);
+          if (!parsed) {
+            return Response.json(
+              { synced: true, error: 'This reset link is invalid or has expired.' },
+              { status: 400 }
+            );
+          }
+          const acc =
+            parsed.email === OWNER_EMAIL
+              ? await ensureAdminInKv(kv)
+              : await kv
+                  .get(`acc:${parsed.email}`)
+                  .then((r) => (r ? (JSON.parse(r) as StoredSyncAccount) : null));
+          const pwdFp = acc ? (await sha256Hex(acc.passwordHash)).slice(0, 16) : '';
+          if (
+            !acc ||
+            !acc.resetNonce ||
+            !acc.resetExpiresAt ||
+            acc.resetExpiresAt <= Date.now() ||
+            !safeEqualStr(acc.resetNonce, parsed.nonce) ||
+            !safeEqualStr(pwdFp, parsed.pwdFp)
+          ) {
+            return Response.json(
+              { synced: true, error: 'This reset link is invalid or has already been used.' },
+              { status: 400 }
+            );
+          }
+          const recoveryKey = await ensureRecoveryKeyInKv(kv, acc);
+          const updated: StoredSyncAccount = {
+            ...acc,
+            passwordHash: await sha256Hex(newPassword),
+            recoveryKey,
+            resetNonce: undefined,
+            resetExpiresAt: undefined,
+            updatedAt: Date.now(),
+          };
+          await kv.put(`acc:${parsed.email}`, JSON.stringify(updated));
+          await recordAccountInIndex(kv, parsed.email);
+          const sessionToken = await signSessionToken(parsed.email, authSecret);
+          return Response.json({
+            synced: true,
+            token: sessionToken,
+            recoveryKey,
+            ...stripPassword(updated),
+          });
+        } catch {
+          return Response.json({ synced: true, error: 'Invalid password reset payload.' }, { status: 400 });
         }
       }
 
@@ -529,7 +1148,68 @@ export default {
         if (!resolved) {
           return Response.json({ synced: true, error: 'Account not found.' }, { status: 404 });
         }
-        return Response.json({ synced: true, ...stripPassword(resolved) });
+        const recoveryKey = await ensureRecoveryKeyInKv(kv, resolved);
+        return Response.json({ synced: true, recoveryKey, ...stripPassword(resolved) });
+      }
+
+      if (url.pathname === '/api/auth/change-password' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          currentPassword?: string;
+          newPassword?: string;
+        };
+        const current =
+          authedEmail === OWNER_EMAIL
+            ? await ensureAdminInKv(kv)
+            : await kv
+                .get(`acc:${authedEmail}`)
+                .then((r) => (r ? (JSON.parse(r) as StoredSyncAccount) : null));
+        if (!current) {
+          return Response.json({ synced: true, error: 'Account not found.' }, { status: 404 });
+        }
+        const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+        const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+        if (newPassword.length < 4 || newPassword.length > 128) {
+          return Response.json(
+            { synced: true, error: 'New password must be 4 to 128 characters.' },
+            { status: 400 }
+          );
+        }
+        if (
+          current.passwordHash !== (await sha256Hex(currentPassword)) &&
+          current.passwordHash !== (await sha256Hex(currentPassword.trim()))
+        ) {
+          return Response.json({ synced: true, error: 'Current password is incorrect.' }, { status: 401 });
+        }
+        const recoveryKey = await ensureRecoveryKeyInKv(kv, current);
+        const updated: StoredSyncAccount = {
+          ...current,
+          passwordHash: await sha256Hex(newPassword),
+          recoveryKey,
+          updatedAt: Date.now(),
+        };
+        await kv.put(`acc:${authedEmail}`, JSON.stringify(updated));
+        await recordAccountInIndex(kv, authedEmail);
+        return Response.json({ synced: true, ok: true, recoveryKey });
+      }
+
+      if (url.pathname === '/api/auth/recovery-key/rotate' && request.method === 'POST') {
+        const current =
+          authedEmail === OWNER_EMAIL
+            ? await ensureAdminInKv(kv)
+            : await kv
+                .get(`acc:${authedEmail}`)
+                .then((r) => (r ? (JSON.parse(r) as StoredSyncAccount) : null));
+        if (!current) {
+          return Response.json({ synced: true, error: 'Account not found.' }, { status: 404 });
+        }
+        const recoveryKey = generateRecoveryKey();
+        const updated: StoredSyncAccount = {
+          ...current,
+          recoveryKey,
+          updatedAt: Date.now(),
+        };
+        await kv.put(`acc:${authedEmail}`, JSON.stringify(updated));
+        return Response.json({ synced: true, recoveryKey });
       }
 
       if (url.pathname === '/api/auth/sync' && request.method === 'POST') {
@@ -539,27 +1219,159 @@ export default {
           plan?: 'free' | 'pro' | 'max';
           billingCycle?: 'monthly' | 'annual';
           usage?: Partial<SyncedUsage>;
+          usageDelta?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
           resetUsage?: boolean;
         };
         const current =
-          authedEmail === 'admin@easyai.app'
+          authedEmail === OWNER_EMAIL
             ? await ensureAdminInKv(kv)
             : await kv.get(`acc:${authedEmail}`).then((r) => (r ? (JSON.parse(r) as StoredSyncAccount) : null));
         if (!current) {
           return Response.json({ synced: true, error: 'Account not found.' }, { status: 404 });
         }
+
+        let nextPlan = current.plan;
+        if (body.plan && ALLOWED_PLANS.includes(body.plan)) {
+          if (authedEmail === OWNER_EMAIL || body.plan === 'free') {
+            nextPlan = body.plan;
+          }
+        }
+
+        const nextUsage = body.resetUsage
+          ? emptyUsage()
+          : body.usageDelta
+            ? applyUsageDelta(current.usage || emptyUsage(), body.usageDelta)
+            : mergeUsageStats(current.usage || emptyUsage(), body.usage, false);
+
         const updated: StoredSyncAccount = {
           ...current,
           name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : current.name,
           callMeName:
             typeof body.callMeName === 'string' ? body.callMeName.trim() : current.callMeName || '',
-          plan: body.plan || current.plan,
-          billingCycle: body.billingCycle || current.billingCycle,
-          usage: mergeUsageStats(current.usage || emptyUsage(), body.usage, body.resetUsage),
+          plan: nextPlan,
+          billingCycle:
+            body.billingCycle === 'annual'
+              ? 'annual'
+              : body.billingCycle === 'monthly'
+                ? 'monthly'
+                : current.billingCycle,
+          usage: nextUsage,
           updatedAt: Date.now(),
         };
         await kv.put(`acc:${authedEmail}`, JSON.stringify(updated));
+        await recordAccountInIndex(kv, authedEmail);
         return Response.json({ synced: true, ...stripPassword(updated) });
+      }
+    }
+
+    if (url.pathname.startsWith('/api/admin/')) {
+      const kv = env.EASYAI_KV;
+      if (!kv) {
+        return Response.json({ synced: false });
+      }
+      const authSecret = (env.AUTH_SECRET || env.GEMINI_API_KEY || 'easyai-worker-sync-secret').trim();
+      const authHeader = request.headers.get('Authorization') || '';
+      const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const authedEmail = bearer ? await verifySessionToken(bearer, authSecret) : null;
+      if (!authedEmail) {
+        return Response.json({ synced: true, error: 'Unauthorized.' }, { status: 401 });
+      }
+      if (authedEmail !== OWNER_EMAIL) {
+        return Response.json({ synced: true, error: 'Owner account access only.' }, { status: 403 });
+      }
+
+      if (url.pathname === '/api/admin/users' && request.method === 'GET') {
+        const list = await listAllAccountsInKv(kv);
+        const users = list.map((acc) => ({ ...stripPassword(acc), updatedAt: acc.updatedAt }));
+        return Response.json({ synced: true, users });
+      }
+
+      if (url.pathname === '/api/admin/users/update' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          email?: string;
+          role?: SyncUserRole;
+          plan?: 'free' | 'pro' | 'max';
+          billingCycle?: 'monthly' | 'annual';
+          customTokenLimit?: number | null;
+          totalTokens?: number;
+          newPassword?: string;
+        };
+        const targetEmail = String(body.email || '').trim().toLowerCase();
+        if (!targetEmail) {
+          return Response.json({ synced: true, error: 'Target user email is required.' }, { status: 400 });
+        }
+
+        const current =
+          targetEmail === OWNER_EMAIL
+            ? await ensureAdminInKv(kv)
+            : await kv.get(`acc:${targetEmail}`).then((r) => (r ? (JSON.parse(r) as StoredSyncAccount) : null));
+        if (!current) {
+          return Response.json({ synced: true, error: 'User account not found.' }, { status: 404 });
+        }
+
+        let nextPasswordHash = current.passwordHash;
+        if (typeof body.newPassword === 'string' && body.newPassword.length > 0) {
+          if (body.newPassword.length < 4 || body.newPassword.length > 128) {
+            return Response.json(
+              { synced: true, error: 'New password must be 4 to 128 characters.' },
+              { status: 400 }
+            );
+          }
+          nextPasswordHash = await sha256Hex(body.newPassword);
+        }
+
+        const nextRole: SyncUserRole =
+          targetEmail === OWNER_EMAIL
+            ? 'admin'
+            : body.role && ALLOWED_ROLES.includes(body.role)
+              ? body.role
+              : current.role;
+
+        const nextPlan: 'free' | 'pro' | 'max' =
+          body.plan && ALLOWED_PLANS.includes(body.plan) ? body.plan : current.plan;
+
+        const nextBilling: 'monthly' | 'annual' =
+          body.billingCycle === 'annual'
+            ? 'annual'
+            : body.billingCycle === 'monthly'
+              ? 'monthly'
+              : current.billingCycle;
+
+        let nextLimit = current.customTokenLimit ?? null;
+        if (body.customTokenLimit === null) {
+          nextLimit = null;
+        } else if (typeof body.customTokenLimit === 'number' && Number.isFinite(body.customTokenLimit)) {
+          nextLimit = Math.min(1_000_000_000, Math.max(0, Math.floor(body.customTokenLimit)));
+        }
+
+        const baseUsage = current.usage || emptyUsage();
+        let nextUsage = baseUsage;
+        if (typeof body.totalTokens === 'number' && Number.isFinite(body.totalTokens)) {
+          const clampedTotal = Math.min(1_000_000_000, Math.max(0, Math.floor(body.totalTokens)));
+          nextUsage = {
+            ...baseUsage,
+            totalInputTokens: clampedTotal,
+            totalOutputTokens: 0,
+            totalTokens: clampedTotal,
+          };
+        }
+
+        const updated: StoredSyncAccount = {
+          ...current,
+          role: nextRole,
+          plan: nextPlan,
+          billingCycle: nextBilling,
+          customTokenLimit: nextLimit,
+          passwordHash: nextPasswordHash,
+          usage: nextUsage,
+          updatedAt: Date.now(),
+        };
+        await kv.put(`acc:${targetEmail}`, JSON.stringify(updated));
+        await recordAccountInIndex(kv, targetEmail);
+        return Response.json({
+          synced: true,
+          user: { ...stripPassword(updated), updatedAt: updated.updatedAt },
+        });
       }
     }
 

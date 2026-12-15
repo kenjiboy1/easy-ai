@@ -24,12 +24,13 @@ import {
   X,
 } from 'lucide-react';
 import { Conversation, Project, UsageStats, UserAccount, UserPreferences } from '../types/chat';
-import { PLAN_CATALOG } from '../utils/storage';
+import { getAccountTokenLimit, getRoleLabel, isOwnerAccount, PLAN_CATALOG } from '../utils/storage';
 import { EasyMark } from './EasyMark';
 
 export type SettingsTabId =
   | 'account'
   | 'billing'
+  | 'user-base'
   | 'appearance'
   | 'your-easyai'
   | 'capabilities'
@@ -176,10 +177,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }, [unstarred]);
 
   const currentPlan = PLAN_CATALOG[account?.plan ?? 'free'];
-  const tokenPct = Math.min(
-    100,
-    Math.round((usage.totalTokens / currentPlan.monthlyTokenLimit) * 100)
-  );
+  const effectiveTokenLimit = getAccountTokenLimit(account);
+  const roleLabel = getRoleLabel(account?.role);
+  const isUnlimitedStaff =
+    isOwnerAccount(account) ||
+    ((account?.role === 'admin' || account?.role === 'co_founder') &&
+      typeof account?.customTokenLimit !== 'number');
+  const isOverLimit = !isUnlimitedStaff && usage.totalTokens >= effectiveTokenLimit;
+  const tokenPct =
+    effectiveTokenLimit > 0
+      ? Math.min(100, Math.round((usage.totalTokens / effectiveTokenLimit) * 100))
+      : usage.totalTokens > 0
+        ? 100
+        : 0;
 
   const commitRename = (id: string) => {
     const trimmed = draftTitle.trim();
@@ -475,22 +485,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
         >
           <div className="flex items-center justify-between text-[11.5px] mb-1.5">
             <span className="font-medium text-[#4A4741] dark:text-[#C5C7CE]">
-              {account?.role === 'admin' ? 'Tokens used (Admin)' : 'Tokens used'}
+              {roleLabel ? `Tokens used (${roleLabel})` : 'Tokens used'}
             </span>
             <span
               className={`font-mono-tabular ${
-                account?.role !== 'admin' && usage.totalTokens >= currentPlan.monthlyTokenLimit
+                isOverLimit
                   ? 'text-[#DC2626] dark:text-[#FCA5A5] font-medium'
                   : 'text-[#6E6A63] dark:text-[#8B8F9A]'
               }`}
             >
-              {usage.totalTokens.toLocaleString()} / {(currentPlan.monthlyTokenLimit / 1000).toLocaleString()}k
+              {usage.totalTokens.toLocaleString()} / {effectiveTokenLimit >= 1000 ? `${(effectiveTokenLimit / 1000).toLocaleString()}k` : effectiveTokenLimit.toLocaleString()}
             </span>
           </div>
           <div className="w-full h-1.5 rounded-full bg-[#1A1917]/10 dark:bg-[#FFFFFF]/10 overflow-hidden">
             <div
               className={`h-full rounded-full transition-all ${
-                account?.role !== 'admin' && usage.totalTokens >= currentPlan.monthlyTokenLimit
+                isOverLimit
                   ? 'bg-[#DC2626]'
                   : 'bg-gradient-to-r from-[#2563EB] to-[#06B6D4]'
               }`}
@@ -644,7 +654,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 {displayName}
               </p>
               <p className="text-[11px] text-[#6E6A63] dark:text-[#8B8F9A] truncate">
-                {currentPlan.name.replace('EasyAI ', '')} plan{account?.role === 'admin' ? ' · Admin' : ''}
+                {currentPlan.name.replace('EasyAI ', '')} plan{roleLabel ? ` · ${roleLabel}` : ''}
               </p>
             </div>
             <ChevronUp className="w-3.5 h-3.5 text-[#6E6A63] dark:text-[#8B8F9A] shrink-0" />

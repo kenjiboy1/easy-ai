@@ -283,6 +283,9 @@ interface StoredSyncAccount {
 const OWNER_EMAIL = 'admin@easyai.app';
 const ALLOWED_ROLES: SyncUserRole[] = ['user', 'support', 'admin', 'co_founder'];
 const ALLOWED_PLANS: Array<'free' | 'pro' | 'max'> = ['free', 'pro', 'max'];
+const LOCAL_RESET_PWD_SENTINEL = '__easyai_local_reset__';
+const usedLocalResetNonces = new Set<string>();
+const recentLocalResetEmails = new Map<string, number>();
 
 function emptyUsage(): SyncedUsage {
   return {
@@ -770,10 +773,252 @@ export default {
 
     if (url.pathname.startsWith('/api/auth/')) {
       const kv = env.EASYAI_KV;
+      const authSecret = (env.AUTH_SECRET || env.GEMINI_API_KEY || 'easyai-worker-sync-secret').trim();
+
+      if (url.pathname === '/api/auth/request-password-reset' && request.method === 'POST') {
+        if (!isEmailDeliveryConfigured(env)) {
+          return Response.json(
+            {
+              synced: true,
+              sent: false,
+              emailNotConfigured: true,
+              error:
+                'Email sending is not enabled on this server yet. Add RESEND_API_KEY (or SENDGRID_API_KEY / BREVO_API_KEY) in Cloudflare Secrets so reset links can be delivered to your inbox.',
+            },
+            { status: 200 }
+          );
+        }
+        try {
+          const body = (await request.json().catch(() => ({}))) as { email?: string };
+          const rawEmail = String(body.email || '').trim().toLowerCase();
+          const cleanEmail = rawEmail === 'admin' ? OWNER_EMAIL : rawEmail;
+          if (!cleanEmail || cleanEmail.length > 254) {
+            return Response.json({ synced: true, sent: false, error: 'Enter a valid email address.' }, { status: 400 });
+          }
+
+          if (kv) {
+            const acc =
+              cleanEmail === OWNER_EMAIL
+                ? await ensureAdminInKv(kv)
+                : await kv
+                    .get(`acc:${cleanEmail}`)
+                    .then((r) => (r ? (JSON.parse(r) as StoredSyncAccount) : null));
+            const recipientEmail =
+              cleanEmail === OWNER_EMAIL ? (env.ADMIN_RESET_EMAIL || '').trim() : acc?.email || '';
+
+            if (acc && recipientEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
+              const now = Date.now();
+              if (!acc.lastResetEmailAt || now - acc.lastResetEmailAt > 30_000) {
+                const nonce = generateRandomHex(16);
+                const exp = now + 30 * 60 * 1000;
+                const resetToken = await signPasswordResetToken(
+                  cleanEmail,
+                  nonce,
+                  acc.passwordHash,
+                  exp,
+                  authSecret
+                );
+                const resetUrl = `${resolveTrustedOrigin(url, env)}/?reset_token=${encodeURIComponent(resetToken)}`;
+                try {
+                  await sendPasswordResetEmail(env, recipientEmail, acc.name, resetUrl);
+                  await kv.put(
+                    `acc:${cleanEmail}`,
+                    JSON.stringify({
+                      ...acc,
+                      resetNonce: nonce,
+                      resetExpiresAt: exp,
+                      lastResetEmailAt: now,
+                    })
+                  );
+                } catch (err) {
+                  console.error('Worker failed to send password reset email:', err);
+                  return Response.json(
+                    {
+                      synced: true,
+                      sent: false,
+                      error: 'Could not send reset email. Check your email provider settings and try again.',
+                    },
+                    { status: 502 }
+                  );
+                }
+              }
+            }
+          } else if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+            const now = Date.now();
+            const lastSent = recentLocalResetEmails.get(cleanEmail) || 0;
+            if (!lastSent || now - lastSent > 30_000) {
+              const nonce = generateRandomHex(16);
+              const exp = now + 30 * 60 * 1000;
+              const resetToken = await signPasswordResetToken(
+                cleanEmail,
+                nonce,
+                LOCAL_RESET_PWD_SENTINEL,
+                exp,
+                authSecret
+              );
+              const resetUrl = `${resolveTrustedOrigin(url, env)}/?reset_token=${encodeURIComponent(resetToken)}`;
+              try {
+                await sendPasswordResetEmail(env, cleanEmail, cleanEmail.split('@')[0] || 'there', resetUrl);
+                if (recentLocalResetEmails.size > 500) {
+                  recentLocalResetEmails.clear();
+                }
+                recentLocalResetEmails.set(cleanEmail, now);
+              } catch (err) {
+                console.error('Worker failed to send local-mode password reset email:', err);
+                return Response.json(
+                  {
+                    synced: true,
+                    sent: false,
+                    error: 'Could not send reset email. Check your email provider settings and try again.',
+                  },
+                  { status: 502 }
+                );
+              }
+            }
+          }
+
+          return Response.json({
+            synced: true,
+            sent: true,
+            message: 'If an account exists for that email, we sent a password reset link.',
+          });
+        } catch {
+          return Response.json({ synced: true, sent: false, error: 'Invalid request payload.' }, { status: 400 });
+        }
+      }
+
+      if (url.pathname === '/api/auth/verify-reset-token' && request.method === 'GET') {
+        const token = String(url.searchParams.get('token') || '').trim();
+        const parsed = await verifyPasswordResetToken(token, authSecret);
+        if (!parsed) {
+          return Response.json(
+            { synced: true, valid: false, error: 'This reset link is invalid or has expired.' },
+            { status: 400 }
+          );
+        }
+        if (!kv) {
+          const expectedLocalFp = (await sha256Hex(LOCAL_RESET_PWD_SENTINEL)).slice(0, 16);
+          if (!safeEqualStr(expectedLocalFp, parsed.pwdFp) || usedLocalResetNonces.has(parsed.nonce)) {
+            return Response.json(
+              { synced: true, valid: false, error: 'This reset link is invalid or has already been used.' },
+              { status: 400 }
+            );
+          }
+          return Response.json({
+            synced: true,
+            localOnly: true,
+            valid: true,
+            maskedEmail: maskEmailAddress(parsed.email),
+          });
+        }
+        const acc =
+          parsed.email === OWNER_EMAIL
+            ? await ensureAdminInKv(kv)
+            : await kv
+                .get(`acc:${parsed.email}`)
+                .then((r) => (r ? (JSON.parse(r) as StoredSyncAccount) : null));
+        const pwdFp = acc ? (await sha256Hex(acc.passwordHash)).slice(0, 16) : '';
+        if (
+          !acc ||
+          !acc.resetNonce ||
+          !acc.resetExpiresAt ||
+          acc.resetExpiresAt <= Date.now() ||
+          !safeEqualStr(acc.resetNonce, parsed.nonce) ||
+          !safeEqualStr(pwdFp, parsed.pwdFp)
+        ) {
+          return Response.json(
+            { synced: true, valid: false, error: 'This reset link is invalid or has already been used.' },
+            { status: 400 }
+          );
+        }
+        return Response.json({ synced: true, valid: true, maskedEmail: maskEmailAddress(acc.email) });
+      }
+
+      if (url.pathname === '/api/auth/confirm-password-reset' && request.method === 'POST') {
+        try {
+          const body = (await request.json().catch(() => ({}))) as {
+            token?: string;
+            newPassword?: string;
+          };
+          const token = typeof body.token === 'string' ? body.token.trim() : '';
+          const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+          if (newPassword.length < 4 || newPassword.length > 128) {
+            return Response.json(
+              { synced: true, error: 'New password must be 4 to 128 characters.' },
+              { status: 400 }
+            );
+          }
+          const parsed = await verifyPasswordResetToken(token, authSecret);
+          if (!parsed) {
+            return Response.json(
+              { synced: true, error: 'This reset link is invalid or has expired.' },
+              { status: 400 }
+            );
+          }
+          if (!kv) {
+            const expectedLocalFp = (await sha256Hex(LOCAL_RESET_PWD_SENTINEL)).slice(0, 16);
+            if (!safeEqualStr(expectedLocalFp, parsed.pwdFp) || usedLocalResetNonces.has(parsed.nonce)) {
+              return Response.json(
+                { synced: true, error: 'This reset link is invalid or has already been used.' },
+                { status: 400 }
+              );
+            }
+            if (usedLocalResetNonces.size > 500) {
+              usedLocalResetNonces.clear();
+            }
+            usedLocalResetNonces.add(parsed.nonce);
+            return Response.json({
+              synced: true,
+              localOnly: true,
+              resetEmail: parsed.email,
+            });
+          }
+          const acc =
+            parsed.email === OWNER_EMAIL
+              ? await ensureAdminInKv(kv)
+              : await kv
+                  .get(`acc:${parsed.email}`)
+                  .then((r) => (r ? (JSON.parse(r) as StoredSyncAccount) : null));
+          const pwdFp = acc ? (await sha256Hex(acc.passwordHash)).slice(0, 16) : '';
+          if (
+            !acc ||
+            !acc.resetNonce ||
+            !acc.resetExpiresAt ||
+            acc.resetExpiresAt <= Date.now() ||
+            !safeEqualStr(acc.resetNonce, parsed.nonce) ||
+            !safeEqualStr(pwdFp, parsed.pwdFp)
+          ) {
+            return Response.json(
+              { synced: true, error: 'This reset link is invalid or has already been used.' },
+              { status: 400 }
+            );
+          }
+          const recoveryKey = await ensureRecoveryKeyInKv(kv, acc);
+          const updated: StoredSyncAccount = {
+            ...acc,
+            passwordHash: await sha256Hex(newPassword),
+            recoveryKey,
+            resetNonce: undefined,
+            resetExpiresAt: undefined,
+            updatedAt: Date.now(),
+          };
+          await kv.put(`acc:${parsed.email}`, JSON.stringify(updated));
+          await recordAccountInIndex(kv, parsed.email);
+          const sessionToken = await signSessionToken(parsed.email, authSecret);
+          return Response.json({
+            synced: true,
+            token: sessionToken,
+            recoveryKey,
+            ...stripPassword(updated),
+          });
+        } catch {
+          return Response.json({ synced: true, error: 'Invalid password reset payload.' }, { status: 400 });
+        }
+      }
+
       if (!kv) {
         return Response.json({ synced: false });
       }
-      const authSecret = (env.AUTH_SECRET || env.GEMINI_API_KEY || 'easyai-worker-sync-secret').trim();
 
       if (url.pathname === '/api/auth/register' && request.method === 'POST') {
         try {
@@ -958,179 +1203,7 @@ export default {
         }
       }
 
-      if (url.pathname === '/api/auth/request-password-reset' && request.method === 'POST') {
-        if (!isEmailDeliveryConfigured(env)) {
-          return Response.json(
-            {
-              synced: true,
-              sent: false,
-              emailNotConfigured: true,
-              error:
-                'Email sending is not enabled on this server yet. Add RESEND_API_KEY (or SENDGRID_API_KEY / BREVO_API_KEY) in Cloudflare Secrets so reset links can be delivered to your inbox.',
-            },
-            { status: 200 }
-          );
-        }
-        try {
-          const body = (await request.json().catch(() => ({}))) as { email?: string };
-          const rawEmail = String(body.email || '').trim().toLowerCase();
-          const cleanEmail = rawEmail === 'admin' ? OWNER_EMAIL : rawEmail;
-          if (!cleanEmail || cleanEmail.length > 254) {
-            return Response.json({ synced: true, sent: false, error: 'Enter a valid email address.' }, { status: 400 });
-          }
 
-          const acc =
-            cleanEmail === OWNER_EMAIL
-              ? await ensureAdminInKv(kv)
-              : await kv
-                  .get(`acc:${cleanEmail}`)
-                  .then((r) => (r ? (JSON.parse(r) as StoredSyncAccount) : null));
-          const recipientEmail =
-            cleanEmail === OWNER_EMAIL ? (env.ADMIN_RESET_EMAIL || '').trim() : acc?.email || '';
-
-          if (acc && recipientEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
-            const now = Date.now();
-            if (!acc.lastResetEmailAt || now - acc.lastResetEmailAt > 30_000) {
-              const nonce = generateRandomHex(16);
-              const exp = now + 30 * 60 * 1000;
-              const resetToken = await signPasswordResetToken(
-                cleanEmail,
-                nonce,
-                acc.passwordHash,
-                exp,
-                authSecret
-              );
-              const resetUrl = `${resolveTrustedOrigin(url, env)}/?reset_token=${encodeURIComponent(resetToken)}`;
-              try {
-                await sendPasswordResetEmail(env, recipientEmail, acc.name, resetUrl);
-                await kv.put(
-                  `acc:${cleanEmail}`,
-                  JSON.stringify({
-                    ...acc,
-                    resetNonce: nonce,
-                    resetExpiresAt: exp,
-                    lastResetEmailAt: now,
-                  })
-                );
-              } catch (err) {
-                console.error('Worker failed to send password reset email:', err);
-                return Response.json(
-                  {
-                    synced: true,
-                    sent: false,
-                    error: 'Could not send reset email. Check your email provider settings and try again.',
-                  },
-                  { status: 502 }
-                );
-              }
-            }
-          }
-
-          return Response.json({
-            synced: true,
-            sent: true,
-            message: 'If an account exists for that email, we sent a password reset link.',
-          });
-        } catch {
-          return Response.json({ synced: true, sent: false, error: 'Invalid request payload.' }, { status: 400 });
-        }
-      }
-
-      if (url.pathname === '/api/auth/verify-reset-token' && request.method === 'GET') {
-        const token = String(url.searchParams.get('token') || '').trim();
-        const parsed = await verifyPasswordResetToken(token, authSecret);
-        if (!parsed) {
-          return Response.json(
-            { synced: true, valid: false, error: 'This reset link is invalid or has expired.' },
-            { status: 400 }
-          );
-        }
-        const acc =
-          parsed.email === OWNER_EMAIL
-            ? await ensureAdminInKv(kv)
-            : await kv
-                .get(`acc:${parsed.email}`)
-                .then((r) => (r ? (JSON.parse(r) as StoredSyncAccount) : null));
-        const pwdFp = acc ? (await sha256Hex(acc.passwordHash)).slice(0, 16) : '';
-        if (
-          !acc ||
-          !acc.resetNonce ||
-          !acc.resetExpiresAt ||
-          acc.resetExpiresAt <= Date.now() ||
-          !safeEqualStr(acc.resetNonce, parsed.nonce) ||
-          !safeEqualStr(pwdFp, parsed.pwdFp)
-        ) {
-          return Response.json(
-            { synced: true, valid: false, error: 'This reset link is invalid or has already been used.' },
-            { status: 400 }
-          );
-        }
-        return Response.json({ synced: true, valid: true, maskedEmail: maskEmailAddress(acc.email) });
-      }
-
-      if (url.pathname === '/api/auth/confirm-password-reset' && request.method === 'POST') {
-        try {
-          const body = (await request.json().catch(() => ({}))) as {
-            token?: string;
-            newPassword?: string;
-          };
-          const token = typeof body.token === 'string' ? body.token.trim() : '';
-          const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
-          if (newPassword.length < 4 || newPassword.length > 128) {
-            return Response.json(
-              { synced: true, error: 'New password must be 4 to 128 characters.' },
-              { status: 400 }
-            );
-          }
-          const parsed = await verifyPasswordResetToken(token, authSecret);
-          if (!parsed) {
-            return Response.json(
-              { synced: true, error: 'This reset link is invalid or has expired.' },
-              { status: 400 }
-            );
-          }
-          const acc =
-            parsed.email === OWNER_EMAIL
-              ? await ensureAdminInKv(kv)
-              : await kv
-                  .get(`acc:${parsed.email}`)
-                  .then((r) => (r ? (JSON.parse(r) as StoredSyncAccount) : null));
-          const pwdFp = acc ? (await sha256Hex(acc.passwordHash)).slice(0, 16) : '';
-          if (
-            !acc ||
-            !acc.resetNonce ||
-            !acc.resetExpiresAt ||
-            acc.resetExpiresAt <= Date.now() ||
-            !safeEqualStr(acc.resetNonce, parsed.nonce) ||
-            !safeEqualStr(pwdFp, parsed.pwdFp)
-          ) {
-            return Response.json(
-              { synced: true, error: 'This reset link is invalid or has already been used.' },
-              { status: 400 }
-            );
-          }
-          const recoveryKey = await ensureRecoveryKeyInKv(kv, acc);
-          const updated: StoredSyncAccount = {
-            ...acc,
-            passwordHash: await sha256Hex(newPassword),
-            recoveryKey,
-            resetNonce: undefined,
-            resetExpiresAt: undefined,
-            updatedAt: Date.now(),
-          };
-          await kv.put(`acc:${parsed.email}`, JSON.stringify(updated));
-          await recordAccountInIndex(kv, parsed.email);
-          const sessionToken = await signSessionToken(parsed.email, authSecret);
-          return Response.json({
-            synced: true,
-            token: sessionToken,
-            recoveryKey,
-            ...stripPassword(updated),
-          });
-        } catch {
-          return Response.json({ synced: true, error: 'Invalid password reset payload.' }, { status: 400 });
-        }
-      }
 
       const authHeader = request.headers.get('Authorization') || '';
       const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';

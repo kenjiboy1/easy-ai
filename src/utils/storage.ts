@@ -1034,6 +1034,8 @@ export async function confirmPasswordResetWithSync(
     });
     const data = (await res.json()) as {
       synced?: boolean;
+      localOnly?: boolean;
+      resetEmail?: string;
       error?: string;
       token?: string;
       recoveryKey?: string;
@@ -1043,6 +1045,35 @@ export async function confirmPasswordResetWithSync(
     };
     if (!data.synced) {
       return { ok: false, error: 'Cannot reach the server to complete password reset.' };
+    }
+    if (res.ok && data.localOnly && data.resetEmail) {
+      const cleanEmail = data.resetEmail.trim().toLowerCase();
+      const db = loadAccountsDb();
+      const idx = db.findIndex((a) => a.email === cleanEmail);
+      if (idx < 0) {
+        return {
+          ok: false,
+          error:
+            'No local account found on this device for that email. Sign up first or bind EASYAI_KV in Cloudflare for synced accounts.',
+        };
+      }
+      const nextRecovery = db[idx].recoveryKey || generateLocalRecoveryKey();
+      db[idx] = {
+        ...db[idx],
+        passwordHash: simpleHash(newPassword),
+        recoveryKey: nextRecovery,
+        updatedAt: Date.now(),
+      };
+      saveAccountsDb(db);
+      saveRecoveryKeyForEmail(cleanEmail, nextRecovery);
+      const { passwordHash: _omit, recoveryKey: _rec, usage: rawUsage, callMeName, updatedAt: _u, ...account } =
+        db[idx];
+      const restoredUsage = rawUsage
+        ? { ...DEFAULT_USAGE, ...rawUsage }
+        : { ...DEFAULT_USAGE, periodStart: Date.now() };
+      saveCurrentAccount(account);
+      saveUsage(restoredUsage);
+      return { ok: true, account, usage: restoredUsage, callMeName: callMeName || '' };
     }
     if (!res.ok || data.error || !data.account) {
       return { ok: false, error: data.error || 'This reset link is invalid or has expired.' };

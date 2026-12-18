@@ -62,6 +62,7 @@ import {
   saveProjects,
   saveUsage,
   syncLocalAccountIfUnlinked,
+  syncSavedLocalAccountsToCloud,
   updateAccountPlan,
   updateAccountProfileLocal,
 } from './utils/storage';
@@ -251,6 +252,7 @@ export default function App() {
 
   // Live cross-device / website <-> desktop app sync for name, plan, and tokens
   const localClaimCheckedEmailRef = useRef<string | null>(null);
+  const localBatchSyncedRef = useRef(false);
   useEffect(() => {
     if (!account) {
       localClaimCheckedEmailRef.current = null;
@@ -269,6 +271,10 @@ export default function App() {
       ) {
         localClaimCheckedEmailRef.current = account.email;
         synced = await syncLocalAccountIfUnlinked(account, loadUsage(), loadPreferences().callMeName);
+      }
+      if (!localBatchSyncedRef.current) {
+        localBatchSyncedRef.current = true;
+        void syncSavedLocalAccountsToCloud({ excludeEmail: account.email });
       }
       if (cancelled || !synced || Date.now() - lastProfileEditRef.current < 2500) return;
 

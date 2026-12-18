@@ -1131,7 +1131,7 @@ const UserBasePanel: React.FC<UserBasePanelProps> = ({ currentAccount, onAdminSe
 
       {synced && !loading && !error && (
         <div className="px-3.5 py-2 rounded-xl border border-[#10B981]/25 bg-[#10B981]/[0.06] text-xs text-[#047857] dark:text-[#34D399]">
-          Cloud database connected — showing all accounts across every browser &amp; device.
+          Cloud database connected — showing {users.length} {users.length === 1 ? 'account' : 'accounts'} across every browser &amp; device.
         </div>
       )}
 

@@ -886,7 +886,7 @@ export async function fetchSyncedAccount(): Promise<AuthSyncResult | null> {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!res.ok) {
-      if (res.status === 401) saveAuthToken(null);
+      if (res.status === 401 || res.status === 404) saveAuthToken(null);
       return null;
     }
     const data = (await res.json()) as {
@@ -1346,6 +1346,16 @@ export async function pushAccountSync(patch: {
   }
 }
 
+function sanitizeAvatarForSync(raw?: string): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(trimmed) && trimmed.length <= 195_000) {
+    return trimmed;
+  }
+  return undefined;
+}
+
 export async function syncLocalAccountIfUnlinked(
   account: UserAccount,
   usage: UsageStats,
@@ -1370,7 +1380,7 @@ export async function syncLocalAccountIfUnlinked(
         email: cleanEmail,
         recoveryKey,
         callMeName,
-        avatarUrl: account.avatarUrl,
+        avatarUrl: sanitizeAvatarForSync(account.avatarUrl),
         usage,
       }),
     });
@@ -1409,6 +1419,72 @@ export async function syncLocalAccountIfUnlinked(
   } catch {
     return null;
   }
+}
+
+export async function syncSavedLocalAccountsToCloud(
+  options?: { excludeEmail?: string; onlyEmails?: Set<string> }
+): Promise<AdminManagedUser[]> {
+  const exclude = options?.excludeEmail?.trim().toLowerCase() || '';
+  const db = loadAccountsDb();
+  const candidates = db.filter((entry) => {
+    const cleanEmail = entry.email.trim().toLowerCase();
+    if (!cleanEmail || cleanEmail === OWNER_EMAIL || cleanEmail === exclude) return false;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) return false;
+    if (options?.onlyEmails && !options.onlyEmails.has(cleanEmail)) return false;
+    return true;
+  });
+  if (candidates.length === 0) return [];
+
+  const newlySynced: AdminManagedUser[] = [];
+  for (const entry of candidates) {
+    const cleanEmail = entry.email.trim().toLowerCase();
+    let recoveryKey = entry.recoveryKey || loadRecoveryKeyForEmail(cleanEmail);
+    if (!recoveryKey || recoveryKey.length < 12) {
+      recoveryKey = generateLocalRecoveryKey();
+      saveRecoveryKeyForEmail(cleanEmail, recoveryKey);
+    }
+    try {
+      const res = await fetch('/api/auth/claim-local', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: entry.name,
+          email: cleanEmail,
+          recoveryKey,
+          callMeName: entry.callMeName || '',
+          avatarUrl: sanitizeAvatarForSync(entry.avatarUrl),
+          usage: entry.usage,
+        }),
+      });
+      if (!res.ok) continue;
+      const data = (await res.json()) as {
+        synced?: boolean;
+        alreadyExists?: boolean;
+        recoveryKey?: string;
+        account?: UserAccount;
+        usage?: UsageStats;
+        callMeName?: string;
+      };
+      if (!data.synced) return newlySynced;
+      if (data.alreadyExists || !data.account) continue;
+      const syncedUsage = data.usage ? { ...DEFAULT_USAGE, ...data.usage } : { ...DEFAULT_USAGE, periodStart: Date.now() };
+      const nextCallMeName = data.callMeName || entry.callMeName || '';
+      upsertAccountInDb(data.account, {
+        recoveryKey: data.recoveryKey || recoveryKey,
+        usage: syncedUsage,
+        callMeName: nextCallMeName,
+      });
+      newlySynced.push({
+        account: data.account,
+        usage: syncedUsage,
+        callMeName: nextCallMeName,
+        updatedAt: Date.now(),
+      });
+    } catch {
+      return newlySynced;
+    }
+  }
+  return newlySynced;
 }
 
 function toManagedUser(entry: StoredCredentialAccount): AdminManagedUser {
@@ -1485,9 +1561,20 @@ export async function fetchAdminUsers(): Promise<{
               });
             }
           }
-          const extraLocalUsers = loadAccountsDb()
-            .filter((entry) => !remoteEmails.has(entry.email.toLowerCase()))
-            .map((entry) => ({ ...toManagedUser(entry), isLocalOnly: true }));
+          const missingLocalEntries = loadAccountsDb().filter(
+            (entry) => !remoteEmails.has(entry.email.toLowerCase())
+          );
+          let uploadedMap = new Map<string, AdminManagedUser>();
+          if (missingLocalEntries.length > 0) {
+            const uploaded = await syncSavedLocalAccountsToCloud({
+              onlyEmails: new Set(missingLocalEntries.map((e) => e.email.toLowerCase())),
+            });
+            uploadedMap = new Map(uploaded.map((u) => [u.account.email.toLowerCase(), u]));
+          }
+          const extraLocalUsers = missingLocalEntries.map((entry) => {
+            const clean = entry.email.toLowerCase();
+            return uploadedMap.get(clean) || { ...toManagedUser(entry), isLocalOnly: true };
+          });
           return {
             synced: true,
             users: sortAdminUsers([...remoteUsers, ...extraLocalUsers]),

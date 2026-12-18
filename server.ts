@@ -305,6 +305,7 @@ interface StoredSyncAccount {
   updatedAt: number;
   callMeName?: string;
   passwordHash: string;
+  preProvisioned?: boolean;
   recoveryKey?: string;
   resetNonce?: string;
   resetExpiresAt?: number;
@@ -315,10 +316,45 @@ interface StoredSyncAccount {
 const ACCOUNTS_STORE_DIR = path.resolve(__dirname, '.data');
 const ACCOUNTS_STORE_PATH = path.join(ACCOUNTS_STORE_DIR, 'accounts.json');
 const OWNER_EMAIL = 'admin@easyai.app';
+const UNCLAIMED_LOCAL_PWD_MARKER = '__easyai_unclaimed_password__';
 const ALLOWED_ROLES: SyncUserRole[] = ['user', 'mod', 'staff', 'support', 'admin', 'co_founder'];
 const ALLOWED_PLANS: Array<'free' | 'pro' | 'max'> = ['free', 'pro', 'max'];
 const SAFE_AVATAR_DATA_URL_RE = /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
 const MAX_AVATAR_DATA_URL_LENGTH = 200_000;
+
+function isUnclaimedPasswordHash(hash?: string): boolean {
+  return !hash || hash === UNCLAIMED_LOCAL_PWD_MARKER;
+}
+
+function resolveRemoteCloudSyncBase(): string | null {
+  const raw = (process.env.CLOUD_SYNC_URL || process.env.EASYAI_REMOTE_URL || '').trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !host ||
+      host === 'localhost' ||
+      host.endsWith('.local') ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host.startsWith('127.') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('169.254.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe80')
+    ) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
 
 function sanitizeAvatarUrl(raw: unknown): string | null | undefined {
   if (raw === undefined) return undefined;
@@ -875,9 +911,60 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
 
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, sync: true, kvBound: true });
+  const remoteCloudBase = resolveRemoteCloudSyncBase();
+
+  app.get('/api/health', async (_req, res) => {
+    if (remoteCloudBase) {
+      try {
+        const upstream = await fetch(`${remoteCloudBase}/api/health`);
+        if (upstream.ok) {
+          const data = (await upstream.json().catch(() => null)) as {
+            ok?: boolean;
+            sync?: boolean;
+            kvBound?: boolean;
+          } | null;
+          if (data) {
+            res.json({
+              ok: true,
+              sync: Boolean(data.sync),
+              kvBound: Boolean(data.kvBound ?? data.sync),
+              remoteSync: true,
+            });
+            return;
+          }
+        }
+      } catch {
+        // Fallback to local health info if remote relay check fails
+      }
+    }
+    res.json({ ok: true, sync: true, kvBound: true, remoteSync: Boolean(remoteCloudBase) });
   });
+
+  if (remoteCloudBase) {
+    const relayAuthOrAdmin = async (req: express.Request, res: express.Response) => {
+      try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (typeof req.headers.authorization === 'string' && req.headers.authorization) {
+          headers.Authorization = req.headers.authorization;
+        }
+        const upstreamUrl = `${remoteCloudBase}${req.originalUrl}`;
+        const init: RequestInit = {
+          method: req.method,
+          headers,
+        };
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          init.body = JSON.stringify(req.body ?? {});
+        }
+        const upstream = await fetch(upstreamUrl, init);
+        const text = await upstream.text();
+        res.status(upstream.status).type('application/json').send(text);
+      } catch {
+        res.status(502).json({ synced: false, error: 'Could not reach cloud sync server.' });
+      }
+    };
+    app.use('/api/auth', relayAuthOrAdmin);
+    app.use('/api/admin', relayAuthOrAdmin);
+  }
 
   app.post('/api/auth/register/request-code', async (req, res) => {
     if (!isEmailDeliveryConfigured()) {
@@ -910,7 +997,12 @@ async function startServer() {
     }
 
     const store = readAccountsStore();
-    if (cleanEmail === 'admin' || cleanEmail === OWNER_EMAIL || store[cleanEmail]) {
+    const existingAcc = store[cleanEmail];
+    if (
+      cleanEmail === 'admin' ||
+      cleanEmail === OWNER_EMAIL ||
+      (existingAcc && !(existingAcc.preProvisioned && isUnclaimedPasswordHash(existingAcc.passwordHash)))
+    ) {
       res.status(409).json({
         synced: true,
         sent: false,
@@ -1035,7 +1127,12 @@ async function startServer() {
     signupChallenges.set(parsed.nonce, tracker);
 
     const store = readAccountsStore();
-    if (parsed.email === 'admin' || parsed.email === OWNER_EMAIL || store[parsed.email]) {
+    const existingAcc = store[parsed.email];
+    if (
+      parsed.email === 'admin' ||
+      parsed.email === OWNER_EMAIL ||
+      (existingAcc && !(existingAcc.preProvisioned && isUnclaimedPasswordHash(existingAcc.passwordHash)))
+    ) {
       res.status(409).json({
         synced: true,
         error: 'An account with this email already exists. Please log in.',
@@ -1044,21 +1141,33 @@ async function startServer() {
     }
 
     const now = Date.now();
-    const recoveryKey = generateRecoveryKey();
-    const acc: StoredSyncAccount = {
-      id: `usr_${now}`,
-      name: parsed.name,
-      email: parsed.email,
-      role: 'user',
-      plan: 'free',
-      billingCycle: 'monthly',
-      createdAt: now,
-      updatedAt: now,
-      callMeName: String(body.callMeName || '').trim(),
-      passwordHash: parsed.passwordHash,
-      recoveryKey,
-      usage: mergeUsageStats(emptyUsage(), body.usage),
-    };
+    const recoveryKey = existingAcc?.recoveryKey || generateRecoveryKey();
+    const acc: StoredSyncAccount = existingAcc
+      ? {
+          ...existingAcc,
+          name: parsed.name,
+          updatedAt: now,
+          callMeName: String(body.callMeName || existingAcc.callMeName || '').trim(),
+          passwordHash: parsed.passwordHash,
+          preProvisioned: false,
+          recoveryKey,
+          usage: mergeUsageStats(existingAcc.usage || emptyUsage(), body.usage),
+        }
+      : {
+          id: `usr_${now}`,
+          name: parsed.name,
+          email: parsed.email,
+          role: 'user',
+          plan: 'free',
+          billingCycle: 'monthly',
+          createdAt: now,
+          updatedAt: now,
+          callMeName: String(body.callMeName || '').trim(),
+          passwordHash: parsed.passwordHash,
+          preProvisioned: false,
+          recoveryKey,
+          usage: mergeUsageStats(emptyUsage(), body.usage),
+        };
     store[parsed.email] = acc;
     writeAccountsStore(store);
     if (isEmailDeliveryConfigured()) {
@@ -1069,6 +1178,81 @@ async function startServer() {
       }
     }
     res.json({ synced: true, token: signSessionToken(parsed.email), recoveryKey, ...stripPassword(acc) });
+  });
+
+  app.post('/api/auth/claim-local', (req, res) => {
+    const body = (req.body || {}) as {
+      name?: string;
+      email?: string;
+      recoveryKey?: string;
+      callMeName?: string;
+      avatarUrl?: string;
+      usage?: Partial<SyncedUsage>;
+    };
+    const cleanEmail = String(body.email || '').trim().toLowerCase();
+    if (!cleanEmail || cleanEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      res.status(400).json({ synced: true, error: 'Valid email is required.' });
+      return;
+    }
+    if (cleanEmail === 'admin' || cleanEmail === OWNER_EMAIL) {
+      res.status(403).json({ synced: true, error: 'Owner account requires password login.' });
+      return;
+    }
+    const suppliedKey = String(body.recoveryKey || '').trim();
+    if (suppliedKey.length < 12 || suppliedKey.length > 128) {
+      res.status(400).json({ synced: true, error: 'Recovery key required.' });
+      return;
+    }
+    const parsedAvatar = sanitizeAvatarUrl(body.avatarUrl);
+    if (parsedAvatar === null) {
+      res.status(400).json({ synced: true, error: 'Invalid avatar format.' });
+      return;
+    }
+
+    const store = readAccountsStore();
+    const existingAcc = store[cleanEmail];
+    if (existingAcc && !(existingAcc.preProvisioned && isUnclaimedPasswordHash(existingAcc.passwordHash))) {
+      res.json({ synced: true, alreadyExists: true });
+      return;
+    }
+
+    const now = Date.now();
+    const cleanName = String(body.name || existingAcc?.name || cleanEmail.split('@')[0] || 'User')
+      .trim()
+      .slice(0, 80);
+    const recoveryKey = existingAcc?.recoveryKey || suppliedKey;
+    const acc: StoredSyncAccount = existingAcc
+      ? {
+          ...existingAcc,
+          name: cleanName || existingAcc.name,
+          avatarUrl: parsedAvatar !== undefined ? parsedAvatar : existingAcc.avatarUrl || '',
+          callMeName: String(body.callMeName || existingAcc.callMeName || '').trim(),
+          passwordHash: UNCLAIMED_LOCAL_PWD_MARKER,
+          preProvisioned: false,
+          recoveryKey,
+          usage: mergeUsageStats(existingAcc.usage || emptyUsage(), body.usage),
+          updatedAt: now,
+        }
+      : {
+          id: `usr_${now}`,
+          name: cleanName || 'User',
+          email: cleanEmail,
+          role: 'user',
+          plan: 'free',
+          billingCycle: 'monthly',
+          avatarUrl: parsedAvatar || '',
+          createdAt: now,
+          updatedAt: now,
+          callMeName: String(body.callMeName || '').trim(),
+          passwordHash: UNCLAIMED_LOCAL_PWD_MARKER,
+          preProvisioned: false,
+          recoveryKey,
+          usage: mergeUsageStats(emptyUsage(), body.usage),
+        };
+
+    store[cleanEmail] = acc;
+    writeAccountsStore(store);
+    res.json({ synced: true, token: signSessionToken(cleanEmail), recoveryKey, ...stripPassword(acc) });
   });
 
   app.post('/api/auth/register', (req, res) => {
@@ -1087,26 +1271,43 @@ async function startServer() {
       return;
     }
     const store = readAccountsStore();
-    if (cleanEmail === 'admin' || store[cleanEmail]) {
+    const existingAcc = store[cleanEmail];
+    if (
+      cleanEmail === 'admin' ||
+      cleanEmail === OWNER_EMAIL ||
+      (existingAcc && !(existingAcc.preProvisioned && isUnclaimedPasswordHash(existingAcc.passwordHash)))
+    ) {
       res.status(409).json({ synced: true, error: 'An account with this email already exists. Please log in.' });
       return;
     }
     const now = Date.now();
-    const recoveryKey = generateRecoveryKey();
-    const acc: StoredSyncAccount = {
-      id: `usr_${now}`,
-      name: cleanName,
-      email: cleanEmail,
-      role: 'user',
-      plan: 'free',
-      billingCycle: 'monthly',
-      createdAt: now,
-      updatedAt: now,
-      callMeName: String(body.callMeName || '').trim(),
-      passwordHash: sha256Hex(password),
-      recoveryKey,
-      usage: mergeUsageStats(emptyUsage(), body.usage),
-    };
+    const recoveryKey = existingAcc?.recoveryKey || generateRecoveryKey();
+    const acc: StoredSyncAccount = existingAcc
+      ? {
+          ...existingAcc,
+          name: cleanName,
+          updatedAt: now,
+          callMeName: String(body.callMeName || existingAcc.callMeName || '').trim(),
+          passwordHash: sha256Hex(password),
+          preProvisioned: false,
+          recoveryKey,
+          usage: mergeUsageStats(existingAcc.usage || emptyUsage(), body.usage),
+        }
+      : {
+          id: `usr_${now}`,
+          name: cleanName,
+          email: cleanEmail,
+          role: 'user',
+          plan: 'free',
+          billingCycle: 'monthly',
+          createdAt: now,
+          updatedAt: now,
+          callMeName: String(body.callMeName || '').trim(),
+          passwordHash: sha256Hex(password),
+          preProvisioned: false,
+          recoveryKey,
+          usage: mergeUsageStats(emptyUsage(), body.usage),
+        };
     store[cleanEmail] = acc;
     writeAccountsStore(store);
     res.json({ synced: true, token: signSessionToken(cleanEmail), recoveryKey, ...stripPassword(acc) });
@@ -1132,27 +1333,48 @@ async function startServer() {
 
     const store = readAccountsStore();
     let acc = store[cleanEmail];
-    if (!acc && body.localMigration && cleanEmail && password.length >= 4) {
+    if (
+      (!acc || (acc.preProvisioned && isUnclaimedPasswordHash(acc.passwordHash))) &&
+      body.localMigration &&
+      cleanEmail &&
+      password.length >= 4
+    ) {
       const now = Date.now();
-      acc = {
-        id: `usr_${now}`,
-        name: String(body.localMigration.name || cleanEmail.split('@')[0] || 'User').trim(),
-        email: cleanEmail,
-        role: 'user',
-        plan: body.localMigration.plan || 'free',
-        billingCycle: body.localMigration.billingCycle || 'monthly',
-        createdAt: now,
-        updatedAt: now,
-        callMeName: String(body.localMigration.callMeName || '').trim(),
-        passwordHash: pwHash,
-        recoveryKey: generateRecoveryKey(),
-        usage: mergeUsageStats(emptyUsage(), body.localMigration.usage),
-      };
+      acc = acc
+        ? {
+            ...acc,
+            name: String(body.localMigration.name || acc.name || cleanEmail.split('@')[0] || 'User').trim(),
+            updatedAt: now,
+            callMeName: String(body.localMigration.callMeName || acc.callMeName || '').trim(),
+            passwordHash: pwHash,
+            preProvisioned: false,
+            recoveryKey: acc.recoveryKey || generateRecoveryKey(),
+            usage: mergeUsageStats(acc.usage || emptyUsage(), body.localMigration.usage),
+          }
+        : {
+            id: `usr_${now}`,
+            name: String(body.localMigration.name || cleanEmail.split('@')[0] || 'User').trim(),
+            email: cleanEmail,
+            role: 'user',
+            plan: body.localMigration.plan || 'free',
+            billingCycle: body.localMigration.billingCycle || 'monthly',
+            createdAt: now,
+            updatedAt: now,
+            callMeName: String(body.localMigration.callMeName || '').trim(),
+            passwordHash: pwHash,
+            preProvisioned: false,
+            recoveryKey: generateRecoveryKey(),
+            usage: mergeUsageStats(emptyUsage(), body.localMigration.usage),
+          };
       store[cleanEmail] = acc;
       writeAccountsStore(store);
     }
 
-    if (!acc || (acc.passwordHash !== pwHash && acc.passwordHash !== pwTrimHash)) {
+    if (
+      !acc ||
+      isUnclaimedPasswordHash(acc.passwordHash) ||
+      (acc.passwordHash !== pwHash && acc.passwordHash !== pwTrimHash)
+    ) {
       res.status(401).json({ synced: true, error: 'Incorrect email or password.' });
       return;
     }
@@ -1191,6 +1413,7 @@ async function startServer() {
     const suppliedKey = typeof body.recoveryKey === 'string' ? body.recoveryKey.trim() : '';
     const hasValidCurrent =
       Boolean(currentPassword) &&
+      !isUnclaimedPasswordHash(acc.passwordHash) &&
       (acc.passwordHash === sha256Hex(currentPassword) ||
         acc.passwordHash === sha256Hex(currentPassword.trim()));
     const hasValidRecovery =
@@ -1208,6 +1431,7 @@ async function startServer() {
     const updated: StoredSyncAccount = {
       ...acc,
       passwordHash: sha256Hex(newPassword),
+      preProvisioned: false,
       recoveryKey,
       resetNonce: undefined,
       resetExpiresAt: undefined,
@@ -1338,6 +1562,7 @@ async function startServer() {
     const updated: StoredSyncAccount = {
       ...acc,
       passwordHash: sha256Hex(newPassword),
+      preProvisioned: false,
       recoveryKey,
       resetNonce: undefined,
       resetExpiresAt: undefined,
@@ -1601,12 +1826,116 @@ async function startServer() {
       billingCycle: nextBilling,
       customTokenLimit: nextLimit,
       passwordHash: nextPasswordHash,
+      preProvisioned:
+        typeof body.newPassword === 'string' && body.newPassword.length >= 4
+          ? false
+          : current.preProvisioned,
       usage: nextUsage,
       updatedAt: Date.now(),
     };
     store[targetEmail] = updated;
     writeAccountsStore(store);
     res.json({ synced: true, user: { ...stripPassword(updated), updatedAt: updated.updatedAt } });
+  });
+
+  app.post('/api/admin/users/provision', (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const authedEmail = bearer ? verifySessionToken(bearer) : null;
+    if (!authedEmail) {
+      res.status(401).json({ synced: true, error: 'Unauthorized.' });
+      return;
+    }
+    if (authedEmail !== OWNER_EMAIL) {
+      res.status(403).json({ synced: true, error: 'Owner account access only.' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      email?: string;
+      name?: string;
+      role?: SyncUserRole;
+      plan?: 'free' | 'pro' | 'max';
+      billingCycle?: 'monthly' | 'annual';
+      customTokenLimit?: number | null;
+      newPassword?: string;
+    };
+    const rawEmail = String(body.email || '').trim().toLowerCase();
+    const targetEmail = rawEmail === 'admin' ? OWNER_EMAIL : rawEmail;
+    if (!targetEmail || targetEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+      res.status(400).json({ synced: true, error: 'Enter a valid customer email address.' });
+      return;
+    }
+
+    const store = readAccountsStore();
+    const existing = store[targetEmail] || null;
+    const hasPassword = typeof body.newPassword === 'string' && body.newPassword.length > 0;
+    if (hasPassword && (body.newPassword!.length < 4 || body.newPassword!.length > 128)) {
+      res.status(400).json({ synced: true, error: 'Password must be 4 to 128 characters.' });
+      return;
+    }
+
+    const nextRole: SyncUserRole =
+      targetEmail === OWNER_EMAIL
+        ? 'admin'
+        : body.role && ALLOWED_ROLES.includes(body.role)
+          ? body.role
+          : existing?.role || 'user';
+    const nextPlan: 'free' | 'pro' | 'max' =
+      body.plan && ALLOWED_PLANS.includes(body.plan) ? body.plan : existing?.plan || 'pro';
+    const nextBilling: 'monthly' | 'annual' =
+      body.billingCycle === 'annual'
+        ? 'annual'
+        : body.billingCycle === 'monthly'
+          ? 'monthly'
+          : existing?.billingCycle || 'monthly';
+    let nextLimit = existing?.customTokenLimit ?? null;
+    if (body.customTokenLimit === null) {
+      nextLimit = null;
+    } else if (typeof body.customTokenLimit === 'number' && Number.isFinite(body.customTokenLimit)) {
+      nextLimit = Math.min(1_000_000_000, Math.max(0, Math.floor(body.customTokenLimit)));
+    }
+
+    const now = Date.now();
+    const cleanName = String(body.name || existing?.name || targetEmail.split('@')[0] || 'User')
+      .trim()
+      .slice(0, 80);
+
+    const nextAcc: StoredSyncAccount = existing
+      ? {
+          ...existing,
+          name: cleanName || existing.name,
+          role: nextRole,
+          plan: nextPlan,
+          billingCycle: nextBilling,
+          customTokenLimit: nextLimit,
+          passwordHash: hasPassword ? sha256Hex(body.newPassword!) : existing.passwordHash,
+          preProvisioned: hasPassword ? false : existing.preProvisioned,
+          updatedAt: now,
+        }
+      : {
+          id: `usr_${now}`,
+          name: cleanName || 'User',
+          email: targetEmail,
+          role: nextRole,
+          plan: nextPlan,
+          billingCycle: nextBilling,
+          customTokenLimit: nextLimit,
+          createdAt: now,
+          updatedAt: now,
+          callMeName: '',
+          passwordHash: hasPassword ? sha256Hex(body.newPassword!) : UNCLAIMED_LOCAL_PWD_MARKER,
+          preProvisioned: !hasPassword,
+          recoveryKey: generateRecoveryKey(),
+          usage: emptyUsage(),
+        };
+
+    store[targetEmail] = nextAcc;
+    writeAccountsStore(store);
+    res.json({
+      synced: true,
+      created: !existing,
+      user: { ...stripPassword(nextAcc), updatedAt: nextAcc.updatedAt },
+    });
   });
 
   app.post('/api/chat', async (req, res) => {

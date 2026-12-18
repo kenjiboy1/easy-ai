@@ -885,7 +885,10 @@ export async function fetchSyncedAccount(): Promise<AuthSyncResult | null> {
     const res = await fetch('/api/auth/me', {
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      if (res.status === 401) saveAuthToken(null);
+      return null;
+    }
     const data = (await res.json()) as {
       synced?: boolean;
       recoveryKey?: string;
@@ -1343,6 +1346,71 @@ export async function pushAccountSync(patch: {
   }
 }
 
+export async function syncLocalAccountIfUnlinked(
+  account: UserAccount,
+  usage: UsageStats,
+  callMeName = ''
+): Promise<AuthSyncResult | null> {
+  if (!account || isOwnerAccount(account) || loadAuthToken()) return null;
+  const cleanEmail = account.email.trim().toLowerCase();
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) return null;
+
+  let recoveryKey = loadRecoveryKeyForEmail(cleanEmail);
+  if (!recoveryKey || recoveryKey.length < 12) {
+    recoveryKey = generateLocalRecoveryKey();
+    saveRecoveryKeyForEmail(cleanEmail, recoveryKey);
+  }
+
+  try {
+    const res = await fetch('/api/auth/claim-local', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: account.name,
+        email: cleanEmail,
+        recoveryKey,
+        callMeName,
+        avatarUrl: account.avatarUrl,
+        usage,
+      }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      synced?: boolean;
+      alreadyExists?: boolean;
+      token?: string;
+      recoveryKey?: string;
+      account?: UserAccount;
+      usage?: UsageStats;
+      callMeName?: string;
+    };
+    if (!data.synced || data.alreadyExists || !data.token || !data.account) {
+      return null;
+    }
+    saveAuthToken(data.token);
+    if (data.recoveryKey) saveRecoveryKeyForEmail(data.account.email, data.recoveryKey);
+    const syncedUsage = data.usage
+      ? { ...DEFAULT_USAGE, ...data.usage }
+      : { ...DEFAULT_USAGE, periodStart: Date.now() };
+    const nextCallMeName = data.callMeName || callMeName || '';
+    upsertAccountInDb(data.account, {
+      recoveryKey: data.recoveryKey || recoveryKey,
+      usage: syncedUsage,
+      callMeName: nextCallMeName,
+    });
+    saveCurrentAccount(data.account);
+    saveUsage(syncedUsage);
+    return {
+      synced: true,
+      account: data.account,
+      usage: syncedUsage,
+      callMeName: nextCallMeName,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function toManagedUser(entry: StoredCredentialAccount): AdminManagedUser {
   const { passwordHash: _omit, recoveryKey: _rec, usage, callMeName, updatedAt, ...account } = entry;
   return {
@@ -1426,6 +1494,7 @@ export async function fetchAdminUsers(): Promise<{
           };
         }
         if (res.status === 401 || res.status === 403) {
+          if (res.status === 401) saveAuthToken(null);
           authFailed = true;
           serverError = data.error;
         }
@@ -1567,6 +1636,133 @@ export async function updateAdminUser(payload: {
     saveUsage(managed.usage);
   }
   return { ok: true, synced: false, user: managed };
+}
+
+export async function provisionAdminUser(payload: {
+  email: string;
+  name?: string;
+  role?: UserRole;
+  plan?: SubscriptionPlanId;
+  billingCycle?: 'monthly' | 'annual';
+  customTokenLimit?: number | null;
+  newPassword?: string;
+}): Promise<{
+  ok: boolean;
+  synced: boolean;
+  created?: boolean;
+  user?: AdminManagedUser;
+  error?: string;
+}> {
+  const rawEmail = payload.email.trim().toLowerCase();
+  const cleanEmail = rawEmail === 'admin' ? OWNER_EMAIL : rawEmail;
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return { ok: false, synced: false, error: 'Enter a valid customer email address.' };
+  }
+
+  const token = loadAuthToken();
+  if (token) {
+    try {
+      const res = await fetch('/api/admin/users/provision', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ ...payload, email: cleanEmail }),
+      });
+      const data = (await res.json()) as {
+        synced?: boolean;
+        created?: boolean;
+        user?: AdminManagedUser;
+        error?: string;
+      };
+      if (data.synced) {
+        if (res.ok && data.user) {
+          upsertAccountInDb(data.user.account, {
+            passwordHash:
+              payload.newPassword && payload.newPassword.length >= 4
+                ? simpleHash(payload.newPassword)
+                : undefined,
+            usage: data.user.usage,
+            callMeName: data.user.callMeName,
+          });
+          return {
+            ok: true,
+            synced: true,
+            created: Boolean(data.created),
+            user: data.user,
+          };
+        }
+        if (res.status !== 401 && res.status !== 403 && res.status !== 404) {
+          return { ok: false, synced: true, error: data.error || 'Could not save customer account.' };
+        }
+      }
+    } catch {
+      // Fallback to local DB when offline
+    }
+  }
+
+  const db = loadAccountsDb();
+  const idx = db.findIndex((a) => a.email === cleanEmail);
+  const existing = idx >= 0 ? db[idx] : null;
+  const now = Date.now();
+  const nextRole: UserRole =
+    cleanEmail === OWNER_EMAIL ? 'admin' : payload.role || existing?.role || 'user';
+  const nextPlan: SubscriptionPlanId = payload.plan || existing?.plan || 'pro';
+  const nextBilling: 'monthly' | 'annual' = payload.billingCycle || existing?.billingCycle || 'monthly';
+  const nextLimit =
+    payload.customTokenLimit === undefined
+      ? existing?.customTokenLimit ?? null
+      : payload.customTokenLimit === null
+        ? null
+        : Math.max(0, Math.floor(payload.customTokenLimit));
+
+  const nextEntry: StoredCredentialAccount = existing
+    ? {
+        ...existing,
+        name: payload.name?.trim() || existing.name,
+        role: nextRole,
+        plan: nextPlan,
+        billingCycle: nextBilling,
+        customTokenLimit: nextLimit,
+        passwordHash:
+          payload.newPassword && payload.newPassword.length >= 4
+            ? simpleHash(payload.newPassword)
+            : existing.passwordHash,
+        updatedAt: now,
+      }
+    : {
+        id: `usr_${now}`,
+        name: payload.name?.trim() || cleanEmail.split('@')[0] || 'User',
+        email: cleanEmail,
+        role: nextRole,
+        plan: nextPlan,
+        billingCycle: nextBilling,
+        customTokenLimit: nextLimit,
+        preProvisioned: !(payload.newPassword && payload.newPassword.length >= 4),
+        createdAt: now,
+        updatedAt: now,
+        passwordHash:
+          payload.newPassword && payload.newPassword.length >= 4
+            ? simpleHash(payload.newPassword)
+            : '',
+        recoveryKey: generateLocalRecoveryKey(),
+        usage: { ...DEFAULT_USAGE, periodStart: now },
+        callMeName: '',
+      };
+
+  if (idx >= 0) {
+    db[idx] = nextEntry;
+  } else {
+    db.push(nextEntry);
+  }
+  saveAccountsDb(db);
+  return {
+    ok: true,
+    synced: false,
+    created: !existing,
+    user: { ...toManagedUser(nextEntry), isLocalOnly: true },
+  };
 }
 
 export function exportConversationToMarkdown(conv: Conversation): string {

@@ -27,6 +27,7 @@ export interface UserAccount {
   billingCycle: 'monthly' | 'annual';
   customTokenLimit?: number | null;
   avatarUrl?: string;
+  preProvisioned?: boolean;
   createdAt: number;
 }
 

@@ -43,6 +43,7 @@ import {
   exportConversationToMarkdown,
   fetchSyncedAccount,
   getAccountTokenLimit,
+  hasSyncedSessionToken,
   isOwnerAccount,
   loadAccountUsage,
   loadConversations,
@@ -60,6 +61,7 @@ import {
   savePreferences,
   saveProjects,
   saveUsage,
+  syncLocalAccountIfUnlinked,
   updateAccountPlan,
   updateAccountProfileLocal,
 } from './utils/storage';
@@ -248,13 +250,26 @@ export default function App() {
   }, [urlResetToken]);
 
   // Live cross-device / website <-> desktop app sync for name, plan, and tokens
+  const localClaimCheckedEmailRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!account) return;
+    if (!account) {
+      localClaimCheckedEmailRef.current = null;
+      return;
+    }
     let cancelled = false;
 
     const pullSync = async () => {
       if (cancelled || Date.now() - lastProfileEditRef.current < 2500) return;
-      const synced = await fetchSyncedAccount();
+      let synced = await fetchSyncedAccount();
+      if (
+        !synced &&
+        !isOwnerAccount(account) &&
+        !hasSyncedSessionToken() &&
+        localClaimCheckedEmailRef.current !== account.email
+      ) {
+        localClaimCheckedEmailRef.current = account.email;
+        synced = await syncLocalAccountIfUnlinked(account, loadUsage(), loadPreferences().callMeName);
+      }
       if (cancelled || !synced || Date.now() - lastProfileEditRef.current < 2500) return;
 
       setAccount((prev) => {

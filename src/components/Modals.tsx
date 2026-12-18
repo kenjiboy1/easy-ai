@@ -28,6 +28,7 @@ import {
   Sparkles,
   Trash2,
   User,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
@@ -59,6 +60,7 @@ import {
   loginAccountWithSync,
   OWNER_EMAIL,
   PLAN_CATALOG,
+  provisionAdminUser,
   requestPasswordResetEmail,
   requestSignupCodeWithSync,
   ROLE_LABELS,
@@ -571,6 +573,11 @@ const UserBaseRow: React.FC<UserBaseRowProps> = ({ entry, onSave }) => {
                   Offline
                 </span>
               )}
+              {entry.account.preProvisioned && (
+                <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded-md border border-[#10B981]/30 bg-[#10B981]/10 text-[#059669] dark:text-[#34D399]">
+                  Pending claim
+                </span>
+              )}
             </div>
             <p className="text-xs text-[#6E6A63] dark:text-[#8B8F9A] truncate">
               {entry.account.email}
@@ -810,6 +817,15 @@ const UserBasePanel: React.FC<UserBasePanelProps> = ({ currentAccount, onAdminSe
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const [grantOpen, setGrantOpen] = useState(false);
+  const [grantEmail, setGrantEmail] = useState('');
+  const [grantName, setGrantName] = useState('');
+  const [grantPlan, setGrantPlan] = useState<SubscriptionPlanId>('pro');
+  const [grantBilling, setGrantBilling] = useState<'monthly' | 'annual'>('monthly');
+  const [grantRole, setGrantRole] = useState<UserRole>('user');
+  const [grantPassword, setGrantPassword] = useState('');
+  const [grantBusy, setGrantBusy] = useState(false);
+  const [grantNotice, setGrantNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const loadUsers = useCallback(async () => {
     setLoading(true);
@@ -850,6 +866,49 @@ const UserBasePanel: React.FC<UserBasePanelProps> = ({ currentAccount, onAdminSe
       await loadUsers();
     } finally {
       setReauthing(false);
+    }
+  };
+
+  const handleGrantSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (grantBusy) return;
+    setGrantNotice(null);
+    if (grantPassword && grantPassword.length < 4) {
+      setGrantNotice({ type: 'err', text: 'Optional password must be at least 4 characters.' });
+      return;
+    }
+    setGrantBusy(true);
+    try {
+      const res = await provisionAdminUser({
+        email: grantEmail,
+        name: grantName || undefined,
+        role: grantRole,
+        plan: grantPlan,
+        billingCycle: grantBilling,
+        newPassword: grantPassword || undefined,
+      });
+      if (!res.ok || !res.user) {
+        setGrantNotice({ type: 'err', text: res.error || 'Could not save customer account.' });
+        return;
+      }
+      setUsers((prev) => {
+        const exists = prev.some((u) => u.account.email === res.user!.account.email);
+        if (exists) {
+          return prev.map((u) => (u.account.email === res.user!.account.email ? res.user! : u));
+        }
+        return [prev[0], res.user!, ...prev.slice(1)].filter(Boolean);
+      });
+      setGrantNotice({
+        type: 'ok',
+        text: res.created
+          ? `Added ${res.user.account.email} with ${PLAN_CATALOG[res.user.account.plan].name}.`
+          : `Updated ${res.user.account.email} to ${PLAN_CATALOG[res.user.account.plan].name}.`,
+      });
+      setGrantEmail('');
+      setGrantName('');
+      setGrantPassword('');
+    } finally {
+      setGrantBusy(false);
     }
   };
 
@@ -907,16 +966,174 @@ const UserBasePanel: React.FC<UserBasePanelProps> = ({ currentAccount, onAdminSe
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void loadUsers()}
-          disabled={loading}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-[#1A1917]/15 dark:border-[#FFFFFF]/15 bg-white dark:bg-[#23252C] text-[#1A1917] dark:text-[#F4F3EF] hover:bg-[#1A1917]/5 dark:hover:bg-[#FFFFFF]/8 cursor-pointer disabled:opacity-60"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          <span>Refresh</span>
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setGrantOpen((v) => !v);
+              setGrantNotice(null);
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#2563EB] hover:bg-[#1D4ED8] text-white cursor-pointer"
+          >
+            <UserPlus className="w-3.5 h-3.5" />
+            <span>Add / Grant plan</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void loadUsers()}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-[#1A1917]/15 dark:border-[#FFFFFF]/15 bg-white dark:bg-[#23252C] text-[#1A1917] dark:text-[#F4F3EF] hover:bg-[#1A1917]/5 dark:hover:bg-[#FFFFFF]/8 cursor-pointer disabled:opacity-60"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
+        </div>
       </div>
+
+      {grantOpen && (
+        <form
+          onSubmit={(e) => void handleGrantSubmit(e)}
+          className="p-4 rounded-xl border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-white dark:bg-[#1E2027] space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h4 className="text-xs font-semibold text-[#1A1917] dark:text-[#F4F3EF]">
+                Grant subscription or add customer by email
+              </h4>
+              <p className="text-[11px] text-[#6E6A63] dark:text-[#8B8F9A]">
+                Works even if the buyer hasn&apos;t signed into this site yet — their plan activates as soon as they sign up or log in.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setGrantOpen(false)}
+              aria-label="Close add customer form"
+              className="p-1 rounded text-[#8E887E] hover:text-[#1A1917] dark:hover:text-[#F4F3EF] cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div>
+              <label className="block text-[11px] font-medium text-[#6E6A63] dark:text-[#8B8F9A] mb-1">
+                Customer email *
+              </label>
+              <input
+                type="email"
+                required
+                value={grantEmail}
+                onChange={(e) => {
+                  setGrantEmail(e.target.value);
+                  if (grantNotice) setGrantNotice(null);
+                }}
+                placeholder="customer@gmail.com"
+                className="w-full px-3 py-1.5 rounded-lg border border-[#1A1917]/15 dark:border-[#FFFFFF]/15 bg-[#FAF9F5] dark:bg-[#17191F] text-xs text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-medium text-[#6E6A63] dark:text-[#8B8F9A] mb-1">
+                Name (optional)
+              </label>
+              <input
+                type="text"
+                value={grantName}
+                onChange={(e) => setGrantName(e.target.value)}
+                placeholder="Display name"
+                className="w-full px-3 py-1.5 rounded-lg border border-[#1A1917]/15 dark:border-[#FFFFFF]/15 bg-[#FAF9F5] dark:bg-[#17191F] text-xs text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-medium text-[#6E6A63] dark:text-[#8B8F9A] mb-1">
+                Subscription
+              </label>
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={grantPlan}
+                  onChange={(e) => setGrantPlan(e.target.value as SubscriptionPlanId)}
+                  className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-[#1A1917]/15 dark:border-[#FFFFFF]/15 bg-[#FAF9F5] dark:bg-[#17191F] text-xs text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB] cursor-pointer"
+                >
+                  <option value="free">EasyAI Free (100k)</option>
+                  <option value="pro">EasyAI Pro (2M)</option>
+                  <option value="max">EasyAI Max (10M)</option>
+                </select>
+                <select
+                  value={grantBilling}
+                  onChange={(e) => setGrantBilling(e.target.value as 'monthly' | 'annual')}
+                  aria-label="Customer billing cycle"
+                  className="px-2 py-1.5 rounded-lg border border-[#1A1917]/15 dark:border-[#FFFFFF]/15 bg-[#FAF9F5] dark:bg-[#17191F] text-xs text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none cursor-pointer"
+                >
+                  <option value="monthly">Monthly</option>
+                  <option value="annual">Annual</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-medium text-[#6E6A63] dark:text-[#8B8F9A] mb-1">
+                Role
+              </label>
+              <select
+                value={grantRole}
+                onChange={(e) => setGrantRole(e.target.value as UserRole)}
+                className="w-full px-2.5 py-1.5 rounded-lg border border-[#1A1917]/15 dark:border-[#FFFFFF]/15 bg-[#FAF9F5] dark:bg-[#17191F] text-xs text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB] cursor-pointer"
+              >
+                <option value="user">User</option>
+                <option value="mod">Mod</option>
+                <option value="staff">Staff</option>
+                <option value="support">Support</option>
+                <option value="admin">Admin</option>
+                <option value="co_founder">Co-Founder</option>
+              </select>
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] font-medium text-[#6E6A63] dark:text-[#8B8F9A] mb-1">
+                Initial password (optional — leave blank so buyer sets their own via signup or reset)
+              </label>
+              <input
+                type="password"
+                value={grantPassword}
+                onChange={(e) => setGrantPassword(e.target.value)}
+                placeholder="Optional password (min 4 chars)"
+                className="w-full px-3 py-1.5 rounded-lg border border-[#1A1917]/15 dark:border-[#FFFFFF]/15 bg-[#FAF9F5] dark:bg-[#17191F] text-xs text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none focus:border-[#2563EB]"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="text-xs">
+              {grantNotice && (
+                <span
+                  className={
+                    grantNotice.type === 'ok'
+                      ? 'text-[#15803D] dark:text-[#4ADE80]'
+                      : 'text-[#DC2626] dark:text-[#FCA5A5]'
+                  }
+                >
+                  {grantNotice.text}
+                </span>
+              )}
+            </div>
+            <button
+              type="submit"
+              disabled={grantBusy || !grantEmail.trim()}
+              className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-[#2563EB] hover:bg-[#1D4ED8] text-white cursor-pointer disabled:opacity-60"
+            >
+              {grantBusy ? 'Saving…' : 'Save customer & plan'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {synced && !loading && !error && (
+        <div className="px-3.5 py-2 rounded-xl border border-[#10B981]/25 bg-[#10B981]/[0.06] text-xs text-[#047857] dark:text-[#34D399]">
+          Cloud database connected — showing all accounts across every browser &amp; device.
+        </div>
+      )}
 
       {!synced && !loading && needsAdminReauth && (
         <form
@@ -924,7 +1141,7 @@ const UserBasePanel: React.FC<UserBasePanelProps> = ({ currentAccount, onAdminSe
           className="p-3.5 rounded-xl border border-[#2563EB]/30 bg-[#2563EB]/[0.06] space-y-2.5"
         >
           <p className="text-xs font-medium text-[#1A1917] dark:text-[#F4F3EF]">
-            Live server connected — confirm your admin password to sync all cloud accounts from other browsers &amp; devices:
+            Same-browser cache only — confirm your admin password to connect to your website&apos;s live database and load accounts from all other browsers &amp; devices:
           </p>
           <div className="flex flex-col sm:flex-row gap-2">
             <input

@@ -127,28 +127,13 @@ ZIP Archive Delivery Capability:
   return parts.join('\n\n');
 }
 
+const PRIMARY_MODEL = 'gemini-helium';
+
 function mapPresetToConfig(preset, extendedThinking) {
-  if (preset === 'swift') {
-    return { model: FALLBACK_MODEL };
-  }
-  if (preset === 'max') {
-    return {
-      model: 'gemini-4-hydrogen',
-      thinkingLevel: ThinkingLevel.XHIGH,
-      includeThoughts: true,
-    };
-  }
-  if (preset === 'deep' || extendedThinking) {
-    return {
-      model: 'gemini-4-hydrogen',
-      thinkingLevel: ThinkingLevel.HIGH,
-      includeThoughts: true,
-    };
-  }
   return {
-    model: 'gemini-4-hydrogen',
-    thinkingLevel: ThinkingLevel.LOW,
-    includeThoughts: false,
+    model: PRIMARY_MODEL,
+    thinkingLevel: ThinkingLevel.HIGH,
+    includeThoughts: preset === 'deep' || preset === 'max' || extendedThinking,
   };
 }
 
@@ -238,6 +223,77 @@ function isQuotaOrRateLimitError(err) {
   );
 }
 
+function isTransientOrOverloadError(err) {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const lower = msg.toLowerCase();
+  return (
+    msg.includes('503') ||
+    msg.includes('502') ||
+    msg.includes('504') ||
+    msg.includes('500') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('DEADLINE_EXCEEDED') ||
+    msg.includes('INTERNAL') ||
+    lower.includes('high demand') ||
+    lower.includes('spikes in demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('temporarily unavailable') ||
+    lower.includes('service unavailable') ||
+    lower.includes('try again later') ||
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('was aborted') ||
+    lower.includes('empty response') ||
+    lower.includes('fetch failed') ||
+    lower.includes('network')
+  );
+}
+
+function isFallbackEligibleError(err) {
+  return isQuotaOrRateLimitError(err) || isTransientOrOverloadError(err);
+}
+
+function buildStreamAttempts(primary, systemInstruction, webSearch) {
+  const attempts = [];
+  const seen = new Set();
+
+  const pushAttempt = (model, thinkingLevel, includeThoughts, withSearch, timeoutMs, allowDuplicate = false) => {
+    const key = `${model}|${thinkingLevel || 'none'}|${Boolean(includeThoughts)}|${withSearch ? 'search' : 'nosearch'}`;
+    if (!allowDuplicate && seen.has(key)) return;
+    seen.add(key);
+
+    const config = { systemInstruction };
+    if (thinkingLevel) {
+      config.thinkingConfig = {
+        thinkingLevel,
+        includeThoughts: Boolean(includeThoughts),
+      };
+    }
+    if (withSearch) {
+      config.tools = [{ googleSearch: {} }];
+    }
+    attempts.push({ model, config, timeoutMs });
+  };
+
+  pushAttempt(PRIMARY_MODEL, ThinkingLevel.HIGH, primary.includeThoughts, webSearch, 22000);
+  if (primary.includeThoughts) {
+    pushAttempt(PRIMARY_MODEL, ThinkingLevel.HIGH, false, webSearch, 18000);
+  } else {
+    pushAttempt(PRIMARY_MODEL, ThinkingLevel.HIGH, false, webSearch, 18000, true);
+  }
+
+  if (webSearch) {
+    pushAttempt(PRIMARY_MODEL, ThinkingLevel.HIGH, false, false, 18000);
+  }
+
+  pushAttempt(FALLBACK_MODEL, undefined, undefined, webSearch, 12000);
+  if (webSearch) {
+    pushAttempt(FALLBACK_MODEL, undefined, undefined, false, 12000);
+  }
+
+  return attempts;
+}
+
 function unwrapErrorMessage(raw) {
   let current = String(raw || '').trim();
   for (let i = 0; i < 3; i++) {
@@ -277,6 +333,10 @@ function formatFriendlyError(err) {
     const retryMatch = /Please retry in ([\dhms.]+)/i.exec(clean);
     const retryNote = retryMatch ? ` Retry window reported: ${retryMatch[1].replace(/\.\d+s$/, 's')}.` : '';
     return `Gemini API free-tier rate limit or daily quota has been reached.${retryNote} Please wait a moment and try again, or upgrade your Gemini API plan in Google AI Studio.`;
+  }
+
+  if (isTransientOrOverloadError(err)) {
+    return 'The AI model is temporarily experiencing high demand. Please wait a few seconds and try again.';
   }
 
   return clean || 'Unexpected error while generating a response.';
@@ -1143,21 +1203,9 @@ async function createDesktopServer() {
         const ai = new GoogleGenAI({ apiKey: settings.apiKey });
         const preset = body.preset || 'balanced';
         const extendedThinking = Boolean(body.extendedThinking);
-        const { model, thinkingLevel, includeThoughts } = mapPresetToConfig(preset, extendedThinking);
-
+        const presetConfig = mapPresetToConfig(preset, extendedThinking);
         const systemInstruction = buildSystemInstruction(body);
-        const primaryConfig = { systemInstruction };
-
-        if (thinkingLevel) {
-          primaryConfig.thinkingConfig = {
-            thinkingLevel,
-            includeThoughts: Boolean(includeThoughts),
-          };
-        }
-
-        if (body.webSearch) {
-          primaryConfig.tools = [{ googleSearch: {} }];
-        }
+        const attempts = buildStreamAttempts(presetConfig, systemInstruction, Boolean(body.webSearch));
 
         let contents = toGeminiContents(body.messages);
         const seenUris = new Set();
@@ -1165,91 +1213,126 @@ async function createDesktopServer() {
         let latestUsage = null;
         let hasEmittedContent = false;
 
-        const runStream = async (targetModel, targetConfig, overrideContents = contents) => {
-          const aiStream = await ai.models.generateContentStream({
-            model: targetModel,
-            contents: overrideContents,
-            config: targetConfig,
-          });
+        const runStream = async (targetModel, targetConfig, timeoutMs, overrideContents = contents) => {
+          const attemptController = new AbortController();
+          let timerCleared = false;
+          const clearTimer = () => {
+            if (!timerCleared) {
+              timerCleared = true;
+              clearTimeout(timer);
+            }
+          };
+          const timer = setTimeout(() => {
+            if (!hasEmittedContent) {
+              attemptController.abort();
+            }
+          }, timeoutMs);
 
-          for await (const chunk of aiStream) {
-            if (aborted) break;
+          try {
+            const aiStream = await ai.models.generateContentStream({
+              model: targetModel,
+              contents: overrideContents,
+              config: {
+                ...targetConfig,
+                abortSignal: attemptController.signal,
+              },
+            });
 
-            const candidate = chunk.candidates && chunk.candidates[0];
-            const parts = candidate && candidate.content && candidate.content.parts;
+            for await (const chunk of aiStream) {
+              if (aborted) break;
 
-            if (Array.isArray(parts)) {
-              for (const part of parts) {
-                if (typeof part.text === 'string' && part.text.length > 0) {
-                  hasEmittedContent = true;
-                  sendEvent({
-                    type: part.thought ? 'thought' : 'text',
-                    text: part.text,
-                  });
+              const candidate = chunk.candidates && chunk.candidates[0];
+              const parts = candidate && candidate.content && candidate.content.parts;
+
+              if (Array.isArray(parts)) {
+                for (const part of parts) {
+                  if (typeof part.text === 'string' && part.text.length > 0) {
+                    clearTimer();
+                    hasEmittedContent = true;
+                    sendEvent({
+                      type: part.thought ? 'thought' : 'text',
+                      text: part.text,
+                    });
+                  }
+                }
+              } else if (typeof chunk.text === 'string' && chunk.text.length > 0) {
+                clearTimer();
+                hasEmittedContent = true;
+                sendEvent({ type: 'text', text: chunk.text });
+              }
+
+              const usageMeta = chunk.usageMetadata;
+              if (usageMeta) {
+                latestUsage = {
+                  inputTokens: usageMeta.promptTokenCount ?? 0,
+                  outputTokens:
+                    (usageMeta.candidatesTokenCount ?? 0) + (usageMeta.thoughtsTokenCount ?? 0),
+                  totalTokens: usageMeta.totalTokenCount ?? 0,
+                };
+              }
+
+              const groundingChunks =
+                candidate &&
+                candidate.groundingMetadata &&
+                candidate.groundingMetadata.groundingChunks;
+              if (Array.isArray(groundingChunks)) {
+                let added = false;
+                for (const gChunk of groundingChunks) {
+                  const web = gChunk && gChunk.web;
+                  if (web && web.uri && !seenUris.has(web.uri)) {
+                    seenUris.add(web.uri);
+                    collectedSources.push({
+                      uri: web.uri,
+                      title: web.title || web.uri,
+                    });
+                    added = true;
+                  }
+                }
+                if (added) {
+                  sendEvent({ type: 'sources', sources: collectedSources });
                 }
               }
-            } else if (typeof chunk.text === 'string' && chunk.text.length > 0) {
-              hasEmittedContent = true;
-              sendEvent({ type: 'text', text: chunk.text });
             }
 
-            const usageMeta = chunk.usageMetadata;
-            if (usageMeta) {
-              latestUsage = {
-                inputTokens: usageMeta.promptTokenCount ?? 0,
-                outputTokens:
-                  (usageMeta.candidatesTokenCount ?? 0) + (usageMeta.thoughtsTokenCount ?? 0),
-                totalTokens: usageMeta.totalTokenCount ?? 0,
-              };
+            if (!aborted && !hasEmittedContent) {
+              throw new Error('Empty response received from model.');
             }
-
-            const groundingChunks =
-              candidate &&
-              candidate.groundingMetadata &&
-              candidate.groundingMetadata.groundingChunks;
-            if (Array.isArray(groundingChunks)) {
-              let added = false;
-              for (const gChunk of groundingChunks) {
-                const web = gChunk && gChunk.web;
-                if (web && web.uri && !seenUris.has(web.uri)) {
-                  seenUris.add(web.uri);
-                  collectedSources.push({
-                    uri: web.uri,
-                    title: web.title || web.uri,
-                  });
-                  added = true;
-                }
-              }
-              if (added) {
-                sendEvent({ type: 'sources', sources: collectedSources });
-              }
-            }
+          } finally {
+            clearTimer();
           }
         };
 
-        try {
-          await runStream(model, primaryConfig);
-        } catch (primaryErr) {
-          if (!aborted && !hasEmittedContent && isInvalidImageError(primaryErr)) {
-            contents = toGeminiContents(body.messages, true);
-            await runStream(model, primaryConfig, contents);
-          } else if (!aborted && !hasEmittedContent && model !== FALLBACK_MODEL && isQuotaOrRateLimitError(primaryErr)) {
-            const fallbackConfig = { systemInstruction };
-            if (body.webSearch) {
-              fallbackConfig.tools = [{ googleSearch: {} }];
+        let lastErr = null;
+        let strippedMedia = false;
+
+        for (let i = 0; i < attempts.length; i++) {
+          if (aborted) break;
+          const attempt = attempts[i];
+          try {
+            await runStream(attempt.model, attempt.config, attempt.timeoutMs, contents);
+            lastErr = null;
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (aborted || hasEmittedContent) {
+              throw err;
             }
-            try {
-              await runStream(FALLBACK_MODEL, fallbackConfig);
-            } catch (fallbackErr) {
-              if (!aborted && !hasEmittedContent && body.webSearch && !isQuotaOrRateLimitError(fallbackErr)) {
-                await runStream(FALLBACK_MODEL, { systemInstruction });
-              } else {
-                throw fallbackErr;
-              }
+            if (!strippedMedia && isInvalidImageError(err)) {
+              strippedMedia = true;
+              contents = toGeminiContents(body.messages, true);
+              i -= 1;
+              continue;
             }
-          } else {
-            throw primaryErr;
+            if (i < attempts.length - 1 && isFallbackEligibleError(err)) {
+              await new Promise((resolve) => setTimeout(resolve, 250));
+              continue;
+            }
+            throw err;
           }
+        }
+
+        if (lastErr && !aborted && !hasEmittedContent) {
+          throw lastErr;
         }
 
         if (!aborted) {

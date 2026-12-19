@@ -118,34 +118,18 @@ ZIP Archive Delivery Capability:
   return parts.join('\n\n');
 }
 
+const PRIMARY_MODEL = 'gemini-helium';
+const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+
 function mapPresetToConfig(preset: ModelPresetId, extendedThinking: boolean): {
   model: string;
   thinkingLevel?: ThinkingLevel;
   includeThoughts?: boolean;
 } {
-  if (preset === 'swift') {
-    return {
-      model: 'gemini-3.5-flash-lite',
-    };
-  }
-  if (preset === 'max') {
-    return {
-      model: 'gemini-4-hydrogen',
-      thinkingLevel: ThinkingLevel.XHIGH,
-      includeThoughts: true,
-    };
-  }
-  if (preset === 'deep' || extendedThinking) {
-    return {
-      model: 'gemini-4-hydrogen',
-      thinkingLevel: ThinkingLevel.HIGH,
-      includeThoughts: true,
-    };
-  }
   return {
-    model: 'gemini-4-hydrogen',
-    thinkingLevel: ThinkingLevel.LOW,
-    includeThoughts: false,
+    model: PRIMARY_MODEL,
+    thinkingLevel: ThinkingLevel.HIGH,
+    includeThoughts: preset === 'deep' || preset === 'max' || extendedThinking,
   };
 }
 
@@ -214,8 +198,6 @@ function toGeminiContents(messages: IncomingMessage[], stripInlineMedia = false)
   });
 }
 
-const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
-
 function isInvalidImageError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
   const lower = msg.toLowerCase();
@@ -236,6 +218,88 @@ function isQuotaOrRateLimitError(err: unknown): boolean {
     lower.includes('rate limit') ||
     lower.includes('too many requests')
   );
+}
+
+function isTransientOrOverloadError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const lower = msg.toLowerCase();
+  return (
+    msg.includes('503') ||
+    msg.includes('502') ||
+    msg.includes('504') ||
+    msg.includes('500') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('DEADLINE_EXCEEDED') ||
+    msg.includes('INTERNAL') ||
+    lower.includes('high demand') ||
+    lower.includes('spikes in demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('temporarily unavailable') ||
+    lower.includes('service unavailable') ||
+    lower.includes('try again later') ||
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('was aborted') ||
+    lower.includes('empty response') ||
+    lower.includes('fetch failed') ||
+    lower.includes('network')
+  );
+}
+
+function isFallbackEligibleError(err: unknown): boolean {
+  return isQuotaOrRateLimitError(err) || isTransientOrOverloadError(err);
+}
+
+function buildStreamAttempts(
+  primary: { model: string; thinkingLevel?: ThinkingLevel; includeThoughts?: boolean },
+  systemInstruction: string,
+  webSearch: boolean
+): Array<{ model: string; config: Record<string, unknown>; timeoutMs: number }> {
+  const attempts: Array<{ model: string; config: Record<string, unknown>; timeoutMs: number }> = [];
+  const seen = new Set<string>();
+
+  const pushAttempt = (
+    model: string,
+    thinkingLevel: ThinkingLevel | undefined,
+    includeThoughts: boolean | undefined,
+    withSearch: boolean,
+    timeoutMs: number,
+    allowDuplicate = false
+  ) => {
+    const key = `${model}|${thinkingLevel || 'none'}|${Boolean(includeThoughts)}|${withSearch ? 'search' : 'nosearch'}`;
+    if (!allowDuplicate && seen.has(key)) return;
+    seen.add(key);
+
+    const config: Record<string, unknown> = { systemInstruction };
+    if (thinkingLevel) {
+      config.thinkingConfig = {
+        thinkingLevel,
+        includeThoughts: Boolean(includeThoughts),
+      };
+    }
+    if (withSearch) {
+      config.tools = [{ googleSearch: {} }];
+    }
+    attempts.push({ model, config, timeoutMs });
+  };
+
+  pushAttempt(PRIMARY_MODEL, ThinkingLevel.HIGH, primary.includeThoughts, webSearch, 22000);
+  if (primary.includeThoughts) {
+    pushAttempt(PRIMARY_MODEL, ThinkingLevel.HIGH, false, webSearch, 18000);
+  } else {
+    pushAttempt(PRIMARY_MODEL, ThinkingLevel.HIGH, false, webSearch, 18000, true);
+  }
+
+  if (webSearch) {
+    pushAttempt(PRIMARY_MODEL, ThinkingLevel.HIGH, false, false, 18000);
+  }
+
+  pushAttempt(FALLBACK_MODEL, undefined, undefined, webSearch, 12000);
+  if (webSearch) {
+    pushAttempt(FALLBACK_MODEL, undefined, undefined, false, 12000);
+  }
+
+  return attempts;
 }
 
 function unwrapErrorMessage(raw: string): string {
@@ -277,6 +341,10 @@ function formatFriendlyError(err: unknown): string {
     const retryMatch = /Please retry in ([\dhms.]+)/i.exec(clean);
     const retryNote = retryMatch ? ` Retry window reported: ${retryMatch[1].replace(/\.\d+s$/, 's')}.` : '';
     return `Gemini API free-tier rate limit or daily quota has been reached.${retryNote} Please wait a moment and try again, or upgrade your Gemini API plan in Google AI Studio.`;
+  }
+
+  if (isTransientOrOverloadError(err)) {
+    return 'The AI model is temporarily experiencing high demand. Please wait a few seconds and try again.';
   }
 
   return clean || 'Unexpected error while generating a response.';
@@ -1967,21 +2035,9 @@ async function startServer() {
       const ai = getAiClient();
       const preset = body.preset || 'balanced';
       const extendedThinking = Boolean(body.extendedThinking);
-      const { model, thinkingLevel, includeThoughts } = mapPresetToConfig(preset, extendedThinking);
-
+      const presetConfig = mapPresetToConfig(preset, extendedThinking);
       const systemInstruction = buildSystemInstruction(body);
-      const primaryConfig: Record<string, unknown> = { systemInstruction };
-
-      if (thinkingLevel) {
-        primaryConfig.thinkingConfig = {
-          thinkingLevel,
-          includeThoughts: Boolean(includeThoughts),
-        };
-      }
-
-      if (body.webSearch) {
-        primaryConfig.tools = [{ googleSearch: {} }];
-      }
+      const attempts = buildStreamAttempts(presetConfig, systemInstruction, Boolean(body.webSearch));
 
       let contents = toGeminiContents(body.messages);
       const seenUris = new Set<string>();
@@ -1992,90 +2048,126 @@ async function startServer() {
       const runStream = async (
         targetModel: string,
         targetConfig: Record<string, unknown>,
+        timeoutMs: number,
         overrideContents = contents
       ) => {
-        const stream = await ai.models.generateContentStream({
-          model: targetModel,
-          contents: overrideContents,
-          config: targetConfig,
-        });
+        const attemptController = new AbortController();
+        let timerCleared = false;
+        const clearTimer = () => {
+          if (!timerCleared) {
+            timerCleared = true;
+            clearTimeout(timer);
+          }
+        };
+        const timer = setTimeout(() => {
+          if (!hasEmittedContent) {
+            attemptController.abort();
+          }
+        }, timeoutMs);
 
-        for await (const chunk of stream) {
-          if (aborted) break;
+        try {
+          const stream = await ai.models.generateContentStream({
+            model: targetModel,
+            contents: overrideContents,
+            config: {
+              ...targetConfig,
+              abortSignal: attemptController.signal,
+            },
+          });
 
-          const candidate = chunk.candidates?.[0];
-          const parts = candidate?.content?.parts;
+          for await (const chunk of stream) {
+            if (aborted) break;
 
-          if (Array.isArray(parts)) {
-            for (const part of parts) {
-              const p = part as { text?: string; thought?: boolean };
-              if (typeof p.text === 'string' && p.text.length > 0) {
-                hasEmittedContent = true;
-                if (p.thought) {
-                  sendEvent({ type: 'thought', text: p.text });
-                } else {
-                  sendEvent({ type: 'text', text: p.text });
+            const candidate = chunk.candidates?.[0];
+            const parts = candidate?.content?.parts;
+
+            if (Array.isArray(parts)) {
+              for (const part of parts) {
+                const p = part as { text?: string; thought?: boolean };
+                if (typeof p.text === 'string' && p.text.length > 0) {
+                  clearTimer();
+                  hasEmittedContent = true;
+                  if (p.thought) {
+                    sendEvent({ type: 'thought', text: p.text });
+                  } else {
+                    sendEvent({ type: 'text', text: p.text });
+                  }
                 }
               }
+            } else if (typeof chunk.text === 'string' && chunk.text.length > 0) {
+              clearTimer();
+              hasEmittedContent = true;
+              sendEvent({ type: 'text', text: chunk.text });
             }
-          } else if (typeof chunk.text === 'string' && chunk.text.length > 0) {
-            hasEmittedContent = true;
-            sendEvent({ type: 'text', text: chunk.text });
-          }
 
-          const usageMeta = chunk.usageMetadata;
-          if (usageMeta) {
-            latestUsage = {
-              inputTokens: usageMeta.promptTokenCount ?? 0,
-              outputTokens: (usageMeta.candidatesTokenCount ?? 0) + (usageMeta.thoughtsTokenCount ?? 0),
-              totalTokens: usageMeta.totalTokenCount ?? 0,
-            };
-          }
+            const usageMeta = chunk.usageMetadata;
+            if (usageMeta) {
+              latestUsage = {
+                inputTokens: usageMeta.promptTokenCount ?? 0,
+                outputTokens: (usageMeta.candidatesTokenCount ?? 0) + (usageMeta.thoughtsTokenCount ?? 0),
+                totalTokens: usageMeta.totalTokenCount ?? 0,
+              };
+            }
 
-          const groundingChunks = candidate?.groundingMetadata?.groundingChunks;
-          if (Array.isArray(groundingChunks)) {
-            let added = false;
-            for (const gChunk of groundingChunks) {
-              const web = (gChunk as { web?: { uri?: string; title?: string } }).web;
-              if (web?.uri && !seenUris.has(web.uri)) {
-                seenUris.add(web.uri);
-                collectedSources.push({
-                  uri: web.uri,
-                  title: web.title || web.uri,
-                });
-                added = true;
+            const groundingChunks = candidate?.groundingMetadata?.groundingChunks;
+            if (Array.isArray(groundingChunks)) {
+              let added = false;
+              for (const gChunk of groundingChunks) {
+                const web = (gChunk as { web?: { uri?: string; title?: string } }).web;
+                if (web?.uri && !seenUris.has(web.uri)) {
+                  seenUris.add(web.uri);
+                  collectedSources.push({
+                    uri: web.uri,
+                    title: web.title || web.uri,
+                  });
+                  added = true;
+                }
+              }
+              if (added) {
+                sendEvent({ type: 'sources', sources: collectedSources });
               }
             }
-            if (added) {
-              sendEvent({ type: 'sources', sources: collectedSources });
-            }
           }
+
+          if (!aborted && !hasEmittedContent) {
+            throw new Error('Empty response received from model.');
+          }
+        } finally {
+          clearTimer();
         }
       };
 
-      try {
-        await runStream(model, primaryConfig);
-      } catch (primaryErr: unknown) {
-        if (!aborted && !hasEmittedContent && isInvalidImageError(primaryErr)) {
-          contents = toGeminiContents(body.messages, true);
-          await runStream(model, primaryConfig, contents);
-        } else if (!aborted && !hasEmittedContent && model !== FALLBACK_MODEL && isQuotaOrRateLimitError(primaryErr)) {
-          const fallbackConfig: Record<string, unknown> = { systemInstruction };
-          if (body.webSearch) {
-            fallbackConfig.tools = [{ googleSearch: {} }];
+      let lastErr: unknown = null;
+      let strippedMedia = false;
+
+      for (let i = 0; i < attempts.length; i++) {
+        if (aborted) break;
+        const attempt = attempts[i];
+        try {
+          await runStream(attempt.model, attempt.config, attempt.timeoutMs, contents);
+          lastErr = null;
+          break;
+        } catch (err: unknown) {
+          lastErr = err;
+          if (aborted || hasEmittedContent) {
+            throw err;
           }
-          try {
-            await runStream(FALLBACK_MODEL, fallbackConfig);
-          } catch (fallbackErr: unknown) {
-            if (!aborted && !hasEmittedContent && body.webSearch && !isQuotaOrRateLimitError(fallbackErr)) {
-              await runStream(FALLBACK_MODEL, { systemInstruction });
-            } else {
-              throw fallbackErr;
-            }
+          if (!strippedMedia && isInvalidImageError(err)) {
+            strippedMedia = true;
+            contents = toGeminiContents(body.messages, true);
+            i -= 1;
+            continue;
           }
-        } else {
-          throw primaryErr;
+          if (i < attempts.length - 1 && isFallbackEligibleError(err)) {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+            continue;
+          }
+          throw err;
         }
+      }
+
+      if (lastErr && !aborted && !hasEmittedContent) {
+        throw lastErr;
       }
 
       if (!aborted) {
@@ -2150,6 +2242,24 @@ async function startServer() {
       return;
     }
     res.download(source.value, 'EasyAI.exe');
+  });
+
+  app.get('/promo-download/:file', (req, res) => {
+    const allowed: Record<string, string> = {
+      'easyai-ad-widescreen.mp4': 'easyai-ad-widescreen.mp4',
+      'easyai-ad-vertical.mp4': 'easyai-ad-vertical.mp4',
+    };
+    const safeName = allowed[req.params.file];
+    if (!safeName) {
+      res.status(404).end();
+      return;
+    }
+    const filePath = path.resolve(__dirname, '.data', 'promo', safeName);
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      res.status(404).end();
+      return;
+    }
+    res.download(filePath, safeName);
   });
 
   if (process.env.NODE_ENV !== 'production') {

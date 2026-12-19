@@ -566,6 +566,7 @@ export default function App() {
         let accThought = '';
         let accSources: GroundingSource[] = [];
         let streamUsage: TokenUsage | null = null;
+        let sawError = false;
 
         const updateAssistant = (patch: Partial<ChatMessage>) => {
           setConversations((prev) =>
@@ -634,6 +635,7 @@ export default function App() {
                 streamUsage = event.usage;
                 updateAssistant({ usage: streamUsage });
               } else if (event.type === 'error') {
+                sawError = true;
                 updateAssistant({
                   content: event.message || 'Unable to generate response.',
                   isError: true,
@@ -645,33 +647,43 @@ export default function App() {
           }
         }
 
-        const finalUsage: TokenUsage = streamUsage ?? {
-          inputTokens: Math.max(
-            1,
-            Math.round(historyMessages.reduce((s, m) => s + m.content.length, 0) / 4)
-          ),
-          outputTokens: Math.max(1, Math.round((accText.length + accThought.length) / 4)),
-          totalTokens: 0,
-        };
-        if (!streamUsage) {
-          finalUsage.totalTokens = finalUsage.inputTokens + finalUsage.outputTokens;
-          updateAssistant({ usage: finalUsage });
+        if (!accText && !accThought && !sawError) {
+          sawError = true;
+          updateAssistant({
+            content: 'No response was received. Please try sending your message again.',
+            isError: true,
+          });
         }
 
-        setUsage((prev) => {
-          const nextUsage: UsageStats = {
-            ...prev,
-            totalInputTokens: prev.totalInputTokens + finalUsage.inputTokens,
-            totalOutputTokens: prev.totalOutputTokens + finalUsage.outputTokens,
-            totalTokens: prev.totalTokens + finalUsage.totalTokens,
-            messagesCount: prev.messagesCount + 1,
+        if (!sawError && (accText || accThought)) {
+          const finalUsage: TokenUsage = streamUsage ?? {
+            inputTokens: Math.max(
+              1,
+              Math.round(historyMessages.reduce((s, m) => s + m.content.length, 0) / 4)
+            ),
+            outputTokens: Math.max(1, Math.round((accText.length + accThought.length) / 4)),
+            totalTokens: 0,
           };
-          if (account?.email) {
-            saveAccountUsage(account.email, nextUsage);
+          if (!streamUsage) {
+            finalUsage.totalTokens = finalUsage.inputTokens + finalUsage.outputTokens;
+            updateAssistant({ usage: finalUsage });
           }
-          void pushAccountSync({ usage: nextUsage, usageDelta: finalUsage });
-          return nextUsage;
-        });
+
+          setUsage((prev) => {
+            const nextUsage: UsageStats = {
+              ...prev,
+              totalInputTokens: prev.totalInputTokens + finalUsage.inputTokens,
+              totalOutputTokens: prev.totalOutputTokens + finalUsage.outputTokens,
+              totalTokens: prev.totalTokens + finalUsage.totalTokens,
+              messagesCount: prev.messagesCount + 1,
+            };
+            if (account?.email) {
+              saveAccountUsage(account.email, nextUsage);
+            }
+            void pushAccountSync({ usage: nextUsage, usageDelta: finalUsage });
+            return nextUsage;
+          });
+        }
       } catch (err: unknown) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           // User stopped generation

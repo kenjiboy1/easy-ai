@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence } from 'motion/react';
 import {
   Download,
   FolderKanban,
@@ -10,6 +11,7 @@ import {
 import { ArtifactPanel } from './components/ArtifactPanel';
 import { Composer, MODEL_PRESETS } from './components/Composer';
 import { EasyMark, getTimeGreeting } from './components/EasyMark';
+import { LandingPage } from './components/LandingPage';
 import { MessageItem } from './components/MessageItem';
 import {
   ArtifactsLibraryModal,
@@ -182,10 +184,8 @@ export default function App() {
 
   const [projectsModalOpen, setProjectsModalOpen] = useState(false);
   const [settingsModalTab, setSettingsModalTab] = useState<SettingsTabId | null>(null);
-  // Pop up Login/Signup instantly when opened while logged out
-  const [authModalMode, setAuthModalMode] = useState<'login' | 'signup' | null>(() =>
-    loadCurrentAccount() ? null : 'login'
-  );
+  // Show the homepage when logged out; open AuthModal on user action or reset link
+  const [authModalMode, setAuthModalMode] = useState<'login' | 'signup' | null>(null);
   const [urlResetToken, setUrlResetToken] = useState<string | null>(() => {
     try {
       const params = new URLSearchParams(window.location.search);
@@ -208,6 +208,7 @@ export default function App() {
   const abortControllerRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const autoOpenedMessageRef = useRef<Set<string>>(new Set());
+  const pendingPromptRef = useRef<string | null>(null);
   const lastProfileEditRef = useRef<number>(0);
   const profileSyncTimerRef = useRef<number | null>(null);
 
@@ -1023,7 +1024,7 @@ export default function App() {
     setPluginsModalOpen(false);
     setHelpModalOpen(false);
     setDownloadsModalOpen(false);
-    setAuthModalMode('login');
+    setAuthModalMode(null);
   }, [account?.email, usage]);
 
   const handleUpdatePreferences = useCallback(
@@ -1057,9 +1058,94 @@ export default function App() {
     return null;
   }, [activeConversation]);
 
+  useEffect(() => {
+    if (!account) return;
+    const queued = pendingPromptRef.current;
+    if (!queued) return;
+    pendingPromptRef.current = null;
+    if (isOverTokenLimit) {
+      setInput(queued);
+      return;
+    }
+    void handleSend(queued);
+  }, [account, handleSend, isOverTokenLimit]);
+
   const greetingName = preferences.personalizedGreetings
     ? preferences.callMeName.trim() || account?.name || preferences.userName
     : undefined;
+
+  if (!account) {
+    const landingLangMap: Record<UserPreferences['language'], 'en' | 'nl' | 'de' | 'fr' | 'es'> = {
+      English: 'en',
+      Nederlands: 'nl',
+      Deutsch: 'de',
+      'Français': 'fr',
+      'Español': 'es',
+    };
+    const prefLangMap: Record<'en' | 'nl' | 'de' | 'fr' | 'es', UserPreferences['language']> = {
+      en: 'English',
+      nl: 'Nederlands',
+      de: 'Deutsch',
+      fr: 'Français',
+      es: 'Español',
+    };
+    const landingLang = landingLangMap[preferences.language] ?? 'en';
+
+    return (
+      <>
+        <LandingPage
+          initialLanguage={landingLang}
+          onLanguageChange={(nextLang) =>
+            setPreferences((p) => ({
+              ...p,
+              language: prefLangMap[nextLang],
+            }))
+          }
+          onOpenAuth={(mode) => setAuthModalMode(mode)}
+          onSubmitPrompt={(text) => {
+            pendingPromptRef.current = text;
+            setAuthModalMode('signup');
+          }}
+          onOpenDownloads={() => setDownloadsModalOpen(true)}
+        />
+
+        <AnimatePresence>
+          {(authModalMode || Boolean(urlResetToken)) && (
+            <AuthModal
+              key="landing-auth-modal"
+              initialMode={authModalMode ?? 'login'}
+              initialResetToken={urlResetToken}
+              onClose={() => {
+                setAuthModalMode(null);
+                if (urlResetToken) {
+                  setUrlResetToken(null);
+                }
+              }}
+              onClearResetToken={() => setUrlResetToken(null)}
+              onSuccess={({ account: acc, usage: restoredUsage, callMeName }) => {
+                setAccount(acc);
+                setUsage(restoredUsage);
+                setAuthModalMode(null);
+                setUrlResetToken(null);
+                setPreferences((p) => ({
+                  ...p,
+                  userName: acc.name || p.userName,
+                  callMeName: callMeName || p.callMeName,
+                }));
+              }}
+            />
+          )}
+        </AnimatePresence>
+
+        {downloadsModalOpen && (
+          <DownloadAppsModal
+            isAdmin={false}
+            onClose={() => setDownloadsModalOpen(false)}
+          />
+        )}
+      </>
+    );
+  }
 
   return (
     <div className="h-screen w-screen overflow-hidden flex bg-[#FAF9F5] dark:bg-[#111317] text-[#1A1917] dark:text-[#F4F3EF]">
@@ -1449,24 +1535,33 @@ export default function App() {
         />
       )}
 
-      {(!account || authModalMode || Boolean(urlResetToken)) && (
-        <AuthModal
-          initialMode={authModalMode ?? 'login'}
-          initialResetToken={urlResetToken}
-          onClearResetToken={() => setUrlResetToken(null)}
-          onSuccess={({ account: acc, usage: restoredUsage, callMeName }) => {
-            setAccount(acc);
-            setUsage(restoredUsage);
-            setAuthModalMode(null);
-            setUrlResetToken(null);
-            setPreferences((p) => ({
-              ...p,
-              userName: acc.name || p.userName,
-              callMeName: callMeName || p.callMeName,
-            }));
-          }}
-        />
-      )}
+      <AnimatePresence>
+        {(authModalMode || Boolean(urlResetToken)) && (
+          <AuthModal
+            key="app-auth-modal"
+            initialMode={authModalMode ?? 'login'}
+            initialResetToken={urlResetToken}
+            onClose={() => {
+              setAuthModalMode(null);
+              if (urlResetToken) {
+                setUrlResetToken(null);
+              }
+            }}
+            onClearResetToken={() => setUrlResetToken(null)}
+            onSuccess={({ account: acc, usage: restoredUsage, callMeName }) => {
+              setAccount(acc);
+              setUsage(restoredUsage);
+              setAuthModalMode(null);
+              setUrlResetToken(null);
+              setPreferences((p) => ({
+                ...p,
+                userName: acc.name || p.userName,
+                callMeName: callMeName || p.callMeName,
+              }));
+            }}
+          />
+        )}
+      </AnimatePresence>
 
       {artifactsLibraryOpen && (
         <ArtifactsLibraryModal

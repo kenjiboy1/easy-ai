@@ -491,7 +491,33 @@ export function updateAccountProfileLocal(
   return nextAccount;
 }
 
-export function registerAccount(name: string, email: string, password: string): {
+export function isValidBirthDate(value: string): boolean {
+  const clean = value.trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(clean);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 1900 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  if (
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day
+  ) {
+    return false;
+  }
+  const now = new Date();
+  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  return parsed.getTime() <= todayUtc;
+}
+
+export function registerAccount(
+  name: string,
+  email: string,
+  password: string,
+  birthDate?: string
+): {
   ok: true;
   account: UserAccount;
   usage: UsageStats;
@@ -502,8 +528,12 @@ export function registerAccount(name: string, email: string, password: string): 
 } {
   const cleanEmail = email.trim().toLowerCase();
   const cleanName = name.trim();
+  const cleanBirthDate = birthDate ? birthDate.trim() : '';
   if (!cleanName || !cleanEmail || password.length < 4) {
     return { ok: false, error: 'Enter your name, a valid email, and a password (min 4 characters).' };
+  }
+  if (cleanBirthDate && !isValidBirthDate(cleanBirthDate)) {
+    return { ok: false, error: 'Enter a valid birthday (not in the future).' };
   }
   const db = loadAccountsDb();
   if (cleanEmail === 'admin' || db.some((a) => a.email === cleanEmail)) {
@@ -517,6 +547,7 @@ export function registerAccount(name: string, email: string, password: string): 
     role: 'user',
     plan: 'free',
     billingCycle: 'monthly',
+    ...(cleanBirthDate ? { birthDate: cleanBirthDate } : {}),
     createdAt: Date.now(),
   };
   const recoveryKey = generateLocalRecoveryKey();
@@ -601,15 +632,20 @@ export interface AuthSyncResult {
 export async function requestSignupCodeWithSync(
   name: string,
   email: string,
-  password: string
+  password: string,
+  birthDate: string
 ): Promise<
   | { ok: true; challengeToken: string; maskedEmail: string }
   | { ok: false; error: string; emailNotConfigured?: boolean }
 > {
   const cleanName = name.trim();
   const cleanEmail = email.trim().toLowerCase();
+  const cleanBirthDate = birthDate.trim();
   if (!cleanName) {
     return { ok: false, error: 'Enter your full name.' };
+  }
+  if (!isValidBirthDate(cleanBirthDate)) {
+    return { ok: false, error: 'Enter a valid birthday (not in the future).' };
   }
   if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
     return { ok: false, error: 'Enter a valid email address.' };
@@ -622,7 +658,7 @@ export async function requestSignupCodeWithSync(
     const res = await fetch('/api/auth/register/request-code', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: cleanName, email: cleanEmail, password }),
+      body: JSON.stringify({ name: cleanName, email: cleanEmail, password, birthDate: cleanBirthDate }),
     });
     const rawText = await res.text();
     type RequestCodePayload = {
@@ -682,7 +718,7 @@ export async function requestSignupCodeWithSync(
 export async function verifySignupCodeWithSync(
   challengeToken: string,
   code: string,
-  pendingSignup: { name: string; email: string; password: string }
+  pendingSignup: { name: string; email: string; password: string; birthDate?: string }
 ): Promise<
   | { ok: true; account: UserAccount; usage: UsageStats; callMeName: string }
   | { ok: false; error: string }
@@ -702,7 +738,7 @@ export async function verifySignupCodeWithSync(
     type VerifyCodePayload = {
       synced?: boolean;
       localOnly?: boolean;
-      verifiedAccount?: { name?: string; email?: string };
+      verifiedAccount?: { name?: string; email?: string; birthDate?: string };
       error?: string;
       token?: string;
       recoveryKey?: string;
@@ -727,7 +763,8 @@ export async function verifySignupCodeWithSync(
       return registerAccount(
         data.verifiedAccount.name || pendingSignup.name,
         data.verifiedAccount.email || pendingSignup.email,
-        pendingSignup.password
+        pendingSignup.password,
+        data.verifiedAccount.birthDate || pendingSignup.birthDate
       );
     }
 

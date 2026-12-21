@@ -12,6 +12,7 @@ import { ArtifactPanel } from './components/ArtifactPanel';
 import { Composer, MODEL_PRESETS } from './components/Composer';
 import { EasyMark, getTimeGreeting } from './components/EasyMark';
 import { LandingPage } from './components/LandingPage';
+import { ReviewsPage } from './components/ReviewsPage';
 import { MessageItem } from './components/MessageItem';
 import {
   ArtifactsLibraryModal,
@@ -186,6 +187,15 @@ export default function App() {
   const [settingsModalTab, setSettingsModalTab] = useState<SettingsTabId | null>(null);
   // Show the homepage when logged out; open AuthModal on user action or reset link
   const [authModalMode, setAuthModalMode] = useState<'login' | 'signup' | null>(null);
+  const [viewingHome, setViewingHome] = useState(false);
+  const [viewingReviews, setViewingReviews] = useState(() => {
+    try {
+      return window.location.pathname === '/reviews';
+    } catch {
+      return false;
+    }
+  });
+  const [autoOpenReviewComposer, setAutoOpenReviewComposer] = useState(false);
   const [urlResetToken, setUrlResetToken] = useState<string | null>(() => {
     try {
       const params = new URLSearchParams(window.location.search);
@@ -209,6 +219,7 @@ export default function App() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const autoOpenedMessageRef = useRef<Set<string>>(new Set());
   const pendingPromptRef = useRef<string | null>(null);
+  const pendingReviewAuthRef = useRef(false);
   const lastProfileEditRef = useRef<number>(0);
   const profileSyncTimerRef = useRef<number | null>(null);
 
@@ -250,6 +261,19 @@ export default function App() {
       // Ignore
     }
   }, [urlResetToken]);
+
+  // Keep /reviews view synced with browser Back / Forward navigation
+  useEffect(() => {
+    const handlePopState = () => {
+      try {
+        setViewingReviews(window.location.pathname === '/reviews');
+      } catch {
+        // Ignore
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   // Live cross-device / website <-> desktop app sync for name, plan, and tokens
   const localClaimCheckedEmailRef = useRef<string | null>(null);
@@ -1025,6 +1049,7 @@ export default function App() {
     setHelpModalOpen(false);
     setDownloadsModalOpen(false);
     setAuthModalMode(null);
+    setViewingHome(false);
   }, [account?.email, usage]);
 
   const handleUpdatePreferences = useCallback(
@@ -1074,7 +1099,7 @@ export default function App() {
     ? preferences.callMeName.trim() || account?.name || preferences.userName
     : undefined;
 
-  if (!account) {
+  if (!account || viewingHome || viewingReviews) {
     const landingLangMap: Record<UserPreferences['language'], 'en' | 'nl' | 'de' | 'fr' | 'es'> = {
       English: 'en',
       Nederlands: 'nl',
@@ -1091,31 +1116,123 @@ export default function App() {
     };
     const landingLang = landingLangMap[preferences.language] ?? 'en';
 
+    const resetReviewsPath = () => {
+      try {
+        if (window.location.pathname === '/reviews') {
+          window.history.pushState({}, '', '/');
+        }
+      } catch {
+        // Ignore
+      }
+    };
+
+    const handleOpenReviews = () => {
+      try {
+        if (window.location.pathname !== '/reviews') {
+          window.history.pushState({}, '', '/reviews');
+        }
+      } catch {
+        // Ignore
+      }
+      setViewingReviews(true);
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    };
+
+    const handleBackHome = (sectionId?: 'features' | 'pricing' | 'download' | 'faq') => {
+      pendingReviewAuthRef.current = false;
+      setAutoOpenReviewComposer(false);
+      resetReviewsPath();
+      setViewingReviews(false);
+      if (account) {
+        setViewingHome(true);
+      }
+      if (sectionId) {
+        window.setTimeout(() => {
+          document.getElementById(sectionId)?.scrollIntoView({ behavior: 'smooth' });
+        }, 80);
+      } else {
+        window.scrollTo({ top: 0, behavior: 'auto' });
+      }
+    };
+
+    const handleOpenWorkspace = () => {
+      pendingReviewAuthRef.current = false;
+      setAutoOpenReviewComposer(false);
+      resetReviewsPath();
+      setViewingReviews(false);
+      setViewingHome(false);
+    };
+
     return (
       <>
-        <LandingPage
-          initialLanguage={landingLang}
-          onLanguageChange={(nextLang) =>
-            setPreferences((p) => ({
-              ...p,
-              language: prefLangMap[nextLang],
-            }))
-          }
-          onOpenAuth={(mode) => setAuthModalMode(mode)}
-          onSubmitPrompt={(text) => {
-            pendingPromptRef.current = text;
-            setAuthModalMode('signup');
-          }}
-          onOpenDownloads={() => setDownloadsModalOpen(true)}
-        />
+        {viewingReviews ? (
+          <ReviewsPage
+            initialLanguage={landingLang}
+            isSignedIn={Boolean(account)}
+            authorName={account?.name ?? ''}
+            authorEmail={account?.email ?? ''}
+            autoOpenComposer={autoOpenReviewComposer}
+            onComposerOpened={() => setAutoOpenReviewComposer(false)}
+            onLanguageChange={(nextLang) =>
+              setPreferences((p) => ({
+                ...p,
+                language: prefLangMap[nextLang],
+              }))
+            }
+            onBackHome={handleBackHome}
+            onOpenAuth={(mode, forReview) => {
+              pendingReviewAuthRef.current = Boolean(forReview);
+              setAuthModalMode(mode);
+            }}
+            onOpenWorkspace={handleOpenWorkspace}
+          />
+        ) : (
+          <LandingPage
+            initialLanguage={landingLang}
+            isSignedIn={Boolean(account)}
+            onLanguageChange={(nextLang) =>
+              setPreferences((p) => ({
+                ...p,
+                language: prefLangMap[nextLang],
+              }))
+            }
+            onOpenAuth={(mode) => {
+              pendingReviewAuthRef.current = false;
+              setAuthModalMode(mode);
+            }}
+            onOpenWorkspace={handleOpenWorkspace}
+            onOpenReviews={handleOpenReviews}
+            onSubmitPrompt={(text) => {
+              if (account) {
+                handleOpenWorkspace();
+                if (!isOverTokenLimit) {
+                  void handleSend(text);
+                }
+                return;
+              }
+              pendingPromptRef.current = text;
+              pendingReviewAuthRef.current = false;
+              setAuthModalMode('signup');
+            }}
+            onOpenDownloads={() => setDownloadsModalOpen(true)}
+          />
+        )}
 
         <AnimatePresence>
           {(authModalMode || Boolean(urlResetToken)) && (
             <AuthModal
               key="landing-auth-modal"
               initialMode={authModalMode ?? 'login'}
+              initialLanguage={landingLang}
+              onLanguageChange={(nextLang) =>
+                setPreferences((p) => ({
+                  ...p,
+                  language: prefLangMap[nextLang],
+                }))
+              }
               initialResetToken={urlResetToken}
               onClose={() => {
+                pendingReviewAuthRef.current = false;
                 setAuthModalMode(null);
                 if (urlResetToken) {
                   setUrlResetToken(null);
@@ -1123,6 +1240,8 @@ export default function App() {
               }}
               onClearResetToken={() => setUrlResetToken(null)}
               onSuccess={({ account: acc, usage: restoredUsage, callMeName }) => {
+                const returnToReviewComposer = pendingReviewAuthRef.current;
+                pendingReviewAuthRef.current = false;
                 setAccount(acc);
                 setUsage(restoredUsage);
                 setAuthModalMode(null);
@@ -1132,6 +1251,16 @@ export default function App() {
                   userName: acc.name || p.userName,
                   callMeName: callMeName || p.callMeName,
                 }));
+                if (returnToReviewComposer) {
+                  setViewingReviews(true);
+                  setViewingHome(false);
+                  setAutoOpenReviewComposer(true);
+                } else {
+                  resetReviewsPath();
+                  setViewingReviews(false);
+                  setViewingHome(false);
+                  setAutoOpenReviewComposer(false);
+                }
               }}
             />
           )}
@@ -1161,6 +1290,7 @@ export default function App() {
           isOpen={sidebarOpenDesktop}
           onCloseMobile={() => {}}
           onToggleCollapse={() => setSidebarOpenDesktop(false)}
+          onGoHome={() => setViewingHome(true)}
           onNewChat={handleNewChat}
           onSelectConversation={handleSelectConversation}
           onDeleteConversation={handleDeleteConversation}
@@ -1199,6 +1329,7 @@ export default function App() {
               isOpen={true}
               onCloseMobile={() => setSidebarOpenMobile(false)}
               onToggleCollapse={() => setSidebarOpenMobile(false)}
+              onGoHome={() => setViewingHome(true)}
               onNewChat={handleNewChat}
               onSelectConversation={handleSelectConversation}
               onDeleteConversation={handleDeleteConversation}
@@ -1540,6 +1671,32 @@ export default function App() {
           <AuthModal
             key="app-auth-modal"
             initialMode={authModalMode ?? 'login'}
+            initialLanguage={
+              preferences.language === 'Nederlands'
+                ? 'nl'
+                : preferences.language === 'Deutsch'
+                  ? 'de'
+                  : preferences.language === 'Français'
+                    ? 'fr'
+                    : preferences.language === 'Español'
+                      ? 'es'
+                      : 'en'
+            }
+            onLanguageChange={(nextLang) =>
+              setPreferences((p) => ({
+                ...p,
+                language:
+                  nextLang === 'nl'
+                    ? 'Nederlands'
+                    : nextLang === 'de'
+                      ? 'Deutsch'
+                      : nextLang === 'fr'
+                        ? 'Français'
+                        : nextLang === 'es'
+                          ? 'Español'
+                          : 'English',
+              }))
+            }
             initialResetToken={urlResetToken}
             onClose={() => {
               setAuthModalMode(null);

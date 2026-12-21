@@ -28,6 +28,7 @@ export interface UserAccount {
   customTokenLimit?: number | null;
   avatarUrl?: string;
   preProvisioned?: boolean;
+  birthDate?: string;
   createdAt: number;
 }
 

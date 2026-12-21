@@ -52,6 +52,7 @@ interface SidebarProps {
   isOpen: boolean;
   onCloseMobile: () => void;
   onToggleCollapse: () => void;
+  onGoHome: () => void;
   onNewChat: (projectId?: string) => void;
   onSelectConversation: (id: string) => void;
   onDeleteConversation: (id: string) => void;
@@ -97,6 +98,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isOpen,
   onCloseMobile,
   onToggleCollapse,
+  onGoHome,
   onNewChat,
   onSelectConversation,
   onDeleteConversation,
@@ -321,10 +323,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="flex items-center justify-between px-3.5 pt-3.5 pb-2.5">
         <button
           type="button"
-          onClick={() => onNewChat()}
-          className="flex items-center gap-2.5 text-[#1A1917] dark:text-[#F4F3EF] cursor-pointer"
+          onClick={() => {
+            onGoHome();
+            onCloseMobile();
+          }}
+          title="Go to home page"
+          aria-label="Go to home page"
+          className="group flex items-center gap-2.5 rounded-lg pr-1 text-[#1A1917] dark:text-[#F4F3EF] hover:opacity-85 transition-opacity cursor-pointer"
         >
-          <EasyMark size={28} />
+          <span className="transition-transform duration-150 group-hover:scale-105">
+            <EasyMark size={28} />
+          </span>
           <span className="text-[17px] font-semibold tracking-tight whitespace-nowrap">
             EasyAI
           </span>

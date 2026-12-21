@@ -377,6 +377,7 @@ interface StoredSyncAccount {
   billingCycle: 'monthly' | 'annual';
   customTokenLimit?: number | null;
   avatarUrl?: string;
+  birthDate?: string;
   createdAt: number;
   updatedAt: number;
   callMeName?: string;
@@ -701,10 +702,32 @@ function generateSixDigitCode(): string {
   }
 }
 
+function isValidBirthDate(value: string): boolean {
+  const clean = value.trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(clean);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 1900 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  if (
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day
+  ) {
+    return false;
+  }
+  const now = new Date();
+  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  return parsed.getTime() <= todayUtc;
+}
+
 async function signSignupVerifyToken(
   payload: {
     name: string;
     email: string;
+    birthDate?: string;
     passwordHash: string;
     code: string;
     nonce: string;
@@ -717,6 +740,7 @@ async function signSignupVerifyToken(
     purpose: 'signup_verify',
     name: payload.name,
     email: payload.email,
+    ...(payload.birthDate ? { birthDate: payload.birthDate } : {}),
     passwordHash: payload.passwordHash,
     codeHash,
     nonce: payload.nonce,
@@ -740,6 +764,7 @@ async function verifySignupVerifyToken(
 ): Promise<{
   name: string;
   email: string;
+  birthDate?: string;
   passwordHash: string;
   codeHash: string;
   nonce: string;
@@ -767,6 +792,7 @@ async function verifySignupVerifyToken(
       purpose?: string;
       name?: string;
       email?: string;
+      birthDate?: string;
       passwordHash?: string;
       codeHash?: string;
       nonce?: string;
@@ -784,9 +810,14 @@ async function verifySignupVerifyToken(
     ) {
       return null;
     }
+    const birthDate =
+      typeof parsed.birthDate === 'string' && isValidBirthDate(parsed.birthDate)
+        ? parsed.birthDate.trim()
+        : undefined;
     return {
       name: parsed.name,
       email: parsed.email,
+      ...(birthDate ? { birthDate } : {}),
       passwordHash: parsed.passwordHash,
       codeHash: parsed.codeHash,
       nonce: parsed.nonce,
@@ -1357,13 +1388,21 @@ export default {
             name?: string;
             email?: string;
             password?: string;
+            birthDate?: string;
           };
           const cleanName = String(body.name || '').trim();
           const cleanEmail = String(body.email || '').trim().toLowerCase();
+          const cleanBirthDate = String(body.birthDate || '').trim();
           const password = typeof body.password === 'string' ? body.password : '';
 
           if (!cleanName || cleanName.length > 80) {
             return Response.json({ synced: true, sent: false, error: 'Enter your full name.' }, { status: 400 });
+          }
+          if (!isValidBirthDate(cleanBirthDate)) {
+            return Response.json(
+              { synced: true, sent: false, error: 'Enter a valid birthday (not in the future).' },
+              { status: 400 }
+            );
           }
           if (!cleanEmail || cleanEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
             return Response.json({ synced: true, sent: false, error: 'Enter a valid email address.' }, { status: 400 });
@@ -1434,6 +1473,7 @@ export default {
             {
               name: cleanName,
               email: cleanEmail,
+              birthDate: cleanBirthDate,
               passwordHash: await sha256Hex(password),
               code,
               nonce,
@@ -1610,6 +1650,7 @@ export default {
               verifiedAccount: {
                 name: parsed.name,
                 email: parsed.email,
+                ...(parsed.birthDate ? { birthDate: parsed.birthDate } : {}),
               },
             });
           }
@@ -1629,6 +1670,7 @@ export default {
             ? {
                 ...existingAcc,
                 name: parsed.name,
+                ...(parsed.birthDate ? { birthDate: parsed.birthDate } : {}),
                 updatedAt: now,
                 callMeName: String(body.callMeName || existingAcc.callMeName || '').trim(),
                 passwordHash: parsed.passwordHash,
@@ -1643,6 +1685,7 @@ export default {
                 role: 'user',
                 plan: 'free',
                 billingCycle: 'monthly',
+                ...(parsed.birthDate ? { birthDate: parsed.birthDate } : {}),
                 createdAt: now,
                 updatedAt: now,
                 callMeName: String(body.callMeName || '').trim(),

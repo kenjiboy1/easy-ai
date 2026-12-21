@@ -13,14 +13,19 @@ import {
   Check,
   ChevronDown,
   Code2,
+  Copy,
   Download,
   FileCode2,
   FolderKanban,
   Globe,
+  Laptop,
   Layers,
   Menu,
+  PenLine,
+  RefreshCw,
   RotateCcw,
   Search,
+  Shield,
   X,
 } from 'lucide-react';
 import { EasyMark } from './EasyMark';
@@ -29,12 +34,16 @@ import { SubscriptionPlanId } from '../types/chat';
 
 export type LandingLang = 'en' | 'nl' | 'de' | 'fr' | 'es';
 type PreviewTab = 'artifact' | 'search' | 'reasoning';
-type NavSection = 'features' | 'pricing' | 'download' | 'faq';
+type PresetTab = 'balanced' | 'deep' | 'max' | 'swift';
+type NavSection = 'features' | 'pricing' | 'reviews' | 'download' | 'faq';
 
 interface LandingPageProps {
   initialLanguage?: LandingLang;
+  isSignedIn?: boolean;
   onLanguageChange?: (lang: LandingLang) => void;
   onOpenAuth: (mode: 'login' | 'signup') => void;
+  onOpenWorkspace?: () => void;
+  onOpenReviews: () => void;
   onSubmitPrompt: (prompt: string) => void;
   onOpenDownloads: () => void;
 }
@@ -57,11 +66,14 @@ const LANGUAGE_OPTIONS: Array<{ id: LandingLang; code: string; label: string }> 
 ];
 
 const FEATURE_ICONS = [BrainCircuit, Layers, Globe, FolderKanban] as const;
+const EXAMPLE_ICONS = [PenLine, Code2, Search] as const;
+const DESKTOP_ICONS = [Laptop, RefreshCw, Shield] as const;
 
 interface LandingCopy {
-  nav: { features: string; pricing: string; download: string; faq: string };
+  nav: { features: string; pricing: string; reviews: string; download: string; faq: string };
   login: string;
   startFree: string;
+  openWorkspace: string;
   kicker: string;
   headline: string;
   subtitle: string;
@@ -105,12 +117,43 @@ interface LandingCopy {
   faqTitle: string;
   faqs: Array<{ q: string; a: string }>;
   footerNote: string;
+  highlights: Array<{ value: string; label: string }>;
+  examplesLabel: string;
+  examplesTitle: string;
+  examples: Array<{ title: string; body: string; prompt: string }>;
+  tryExample: string;
+  closingTitle: string;
+  closingSubtitle: string;
+  closingCta: string;
+  footerProductLabel: string;
+  footerAccountLabel: string;
+  copyright: string;
+  copyCodeLabel: string;
+  copiedLabel: string;
+  presetsLabel: string;
+  presetsTitle: string;
+  presetsMeta: string;
+  presetsUsePrompt: string;
+  presets: Array<{
+    id: PresetTab;
+    label: string;
+    bestFor: string;
+    description: string;
+    prompt: string;
+    response: string;
+  }>;
+  promptSampleLabel: string;
+  compareOpenLabel: string;
+  compareCloseLabel: string;
+  compareFeatureCol: string;
+  compareRows: Array<{ label: string; free: string; pro: string; max: string }>;
+  desktopFeatures: Array<{ title: string; body: string }>;
   switchLanguageAria: string;
 }
 
 const COPY: Record<LandingLang, LandingCopy> = {
   en: {
-    nav: { features: 'Features', pricing: 'Pricing', download: 'Windows', faq: 'FAQ' },
+    nav: { features: 'Features', pricing: 'Pricing', reviews: 'Reviews', download: 'Windows', faq: 'FAQ' },
     login: 'Log in',
     startFree: 'Start free',
     kicker: 'EasyAI Free · 100,000 tokens included every month',
@@ -149,7 +192,7 @@ const COPY: Record<LandingLang, LandingCopy> = {
       {
         title: 'High reasoning across every preset',
         body: 'Balanced, Deep Think, Max Reason, and Swift all run with High reasoning and automatic fallback protection if a model hits heavy traffic.',
-        detail: 'Gemini Helium · High',
+        detail: 'Always High · Fallback',
       },
       {
         title: 'Live Artifacts and ZIP downloads',
@@ -204,10 +247,119 @@ const COPY: Record<LandingLang, LandingCopy> = {
       },
     ],
     footerNote: 'Calm AI workspace for web and Windows.',
+    highlights: [
+      { value: '100,000', label: 'Free tokens every month' },
+      { value: 'High', label: 'Reasoning on every preset' },
+      { value: '5', label: 'Built-in interface languages' },
+      { value: 'Web & Win', label: 'Synced account and history' },
+    ],
+    examplesLabel: 'Made for real work',
+    examplesTitle: 'Start from a prompt, finish with something usable.',
+    examples: [
+      {
+        title: 'Write with clarity',
+        body: 'Turn rough notes into crisp emails, documentation, or release notes across four writing tones.',
+        prompt: 'Turn these bullet points into a concise v2.4 release note for users',
+      },
+      {
+        title: 'Build and debug code',
+        body: 'Preview live HTML, React, and SVG Artifacts beside the chat, or inspect multi-file fixes.',
+        prompt: 'Build a clean responsive pricing table component in React and Tailwind',
+      },
+      {
+        title: 'Research with sources',
+        body: 'Enable Web Search for current facts and verify every reference directly beneath the reply.',
+        prompt: 'Compare the latest Vite bundler updates with official source links',
+      },
+    ],
+    tryExample: 'Try this prompt',
+    closingTitle: 'A calmer place to think and build.',
+    closingSubtitle: 'Start free with 100,000 tokens every month. No credit card required.',
+    closingCta: 'Start free',
+    footerProductLabel: 'Product',
+    footerAccountLabel: 'Account',
+    copyright: '© 2026 EasyAI',
+    copyCodeLabel: 'Copy',
+    copiedLabel: 'Copied',
+    presetsLabel: 'Reasoning presets',
+    presetsTitle: 'Choose how deeply EasyAI thinks.',
+    presetsMeta: 'Always High reasoning · Auto fallback',
+    presetsUsePrompt: 'Try this preset prompt',
+    presets: [
+      {
+        id: 'balanced',
+        label: 'Balanced',
+        bestFor: 'Everyday chat, writing, and quick code edits',
+        description:
+          'The calm default for most tasks. Clear structure, thoughtful reasoning, and fast replies without over-explaining.',
+        prompt: 'Refactor this helper to handle empty arrays safely without changing its return type.',
+        response:
+          'Guard the empty input at the top and return the existing fallback shape so callers never need to branch on undefined.',
+      },
+      {
+        id: 'deep',
+        label: 'Deep Think',
+        bestFor: 'Debugging, architecture choices, and multi-step logic',
+        description:
+          'Works through edge cases, trade-offs, and constraints carefully before writing the final answer or patch.',
+        prompt: 'Why does our token refresh occasionally race when two tabs wake up at once?',
+        response:
+          'Both tabs read the same expiring token before either writes back. Add a single-flight lock or broadcast channel so only one refresh executes.',
+      },
+      {
+        id: 'max',
+        label: 'Max Reason',
+        bestFor: 'Complex specs, full-file reviews, and tricky migrations',
+        description:
+          'Built for high-stakes problem solving where missing one detail matters—keeping assumptions and verification explicit.',
+        prompt: 'Outline a zero-downtime migration plan for renaming a heavily queried user column.',
+        response:
+          'Phase 1: add the new nullable column and dual-write. Phase 2: backfill in batches. Phase 3: switch reads, verify metrics, then retire the old field.',
+      },
+      {
+        id: 'swift',
+        label: 'Swift',
+        bestFor: 'Short rewrites, quick lookups, and rapid iteration',
+        description:
+          'Trimmed for momentum when you want crisp, direct answers while still running on High reasoning underneath.',
+        prompt: 'Give me three tighter subjects for our v2.4 desktop release email.',
+        response:
+          '1. EasyAI v2.4 is out for Windows\n2. Faster startup and ZIP export in v2.4\n3. New in v2.4: five languages, one workspace',
+      },
+    ],
+    promptSampleLabel: 'Sample prompt',
+    compareOpenLabel: 'Compare all plan features',
+    compareCloseLabel: 'Hide comparison',
+    compareFeatureCol: 'Feature',
+    compareRows: [
+      { label: 'Monthly token allowance', free: '100,000', pro: '1,000,000', max: '5,000,000' },
+      { label: 'Reasoning level', free: 'High + fallback', pro: 'High + fallback', max: 'High + fallback' },
+      { label: 'Live HTML, React & SVG Artifacts', free: 'Included', pro: 'Included', max: 'Included' },
+      { label: 'Multi-file ZIP exports', free: 'Included', pro: 'Included', max: 'Included' },
+      { label: 'Web Search with clickable sources', free: 'Included', pro: 'Included', max: 'Included' },
+      { label: 'Projects & custom instructions', free: 'Included', pro: 'Included', max: 'Included' },
+      { label: 'Windows desktop sync (EasyAI.exe)', free: 'Included', pro: 'Included', max: 'Included' },
+      { label: 'Interface languages', free: '5 languages', pro: '5 languages', max: '5 languages' },
+    ],
+    desktopFeatures: [
+      {
+        title: 'Dedicated Windows window',
+        body: 'Keep EasyAI open beside your editor without losing it inside browser tabs.',
+      },
+      {
+        title: 'Synced profile and balance',
+        body: 'Your plan, history, and monthly token quota match easyaicode.nl automatically.',
+      },
+      {
+        title: 'Built-in security & updates',
+        body: 'Uses the same account sign-in and stays aligned with every web release.',
+      },
+    ],
     switchLanguageAria: 'Switch language',
+    openWorkspace: 'Open workspace',
   },
   nl: {
-    nav: { features: 'Functies', pricing: 'Prijzen', download: 'Windows', faq: 'FAQ' },
+    nav: { features: 'Functies', pricing: 'Prijzen', reviews: 'Reviews', download: 'Windows', faq: 'FAQ' },
     login: 'Inloggen',
     startFree: 'Gratis starten',
     kicker: 'EasyAI Free · Elke maand 100.000 tokens inbegrepen',
@@ -246,7 +398,7 @@ const COPY: Record<LandingLang, LandingCopy> = {
       {
         title: 'High reasoning bij elke preset',
         body: 'Balanced, Deep Think, Max Reason en Swift draaien allemaal op High reasoning met automatische fallback als een model druk bezet is.',
-        detail: 'Gemini Helium · High',
+        detail: 'Altijd High · Fallback',
       },
       {
         title: 'Live Artifacts en ZIP-downloads',
@@ -301,10 +453,119 @@ const COPY: Record<LandingLang, LandingCopy> = {
       },
     ],
     footerNote: 'Rustige AI-workspace voor web en Windows.',
+    highlights: [
+      { value: '100.000', label: 'Gratis tokens per maand' },
+      { value: 'High', label: 'Reasoning bij elke preset' },
+      { value: '5', label: 'Ingebouwde talen' },
+      { value: 'Web & Win', label: 'Account en chats synchroon' },
+    ],
+    examplesLabel: 'Voor echt werk',
+    examplesTitle: 'Begin met één vraag, eindig met een direct resultaat.',
+    examples: [
+      {
+        title: 'Helder schrijven',
+        body: 'Maak van losse aantekeningen strakke e-mails, documentatie of release notes in vier schrijfstijlen.',
+        prompt: 'Maak van deze steekwoorden een korte en heldere release note voor v2.4',
+      },
+      {
+        title: 'Bouwen en debuggen',
+        body: 'Bekijk live HTML-, React- en SVG-Artifacts direct naast je chat of los fouten in meerdere bestanden op.',
+        prompt: 'Bouw een strakke responsieve prijspagina in React en Tailwind',
+      },
+      {
+        title: 'Onderzoek met bronnen',
+        body: 'Zet Web Search aan voor actuele informatie en controleer elke bronlink direct onder het antwoord.',
+        prompt: 'Vergelijk de nieuwste updates in Vite met officiële bronlinks',
+      },
+    ],
+    tryExample: 'Probeer deze prompt',
+    closingTitle: 'Een rustigere plek om te denken en te bouwen.',
+    closingSubtitle: 'Start gratis met 100.000 tokens per maand. Geen creditcard nodig.',
+    closingCta: 'Gratis starten',
+    footerProductLabel: 'Product',
+    footerAccountLabel: 'Account',
+    copyright: '© 2026 EasyAI',
+    copyCodeLabel: 'Kopiëren',
+    copiedLabel: 'Gekopieerd',
+    presetsLabel: 'Reasoning-presets',
+    presetsTitle: 'Kies hoe diep EasyAI meedenkt.',
+    presetsMeta: 'Altijd High reasoning · Fallback',
+    presetsUsePrompt: 'Probeer deze preset-prompt',
+    presets: [
+      {
+        id: 'balanced',
+        label: 'Balanced',
+        bestFor: 'Dagelijkse chats, schrijven en snelle code-edits',
+        description:
+          'De rustige standaard voor de meeste taken. Duidelijke structuur, scherp denkwerk en vlotte antwoorden zonder omwegen.',
+        prompt: 'Pas deze helper aan zodat lege arrays veilig worden afgehandeld zonder het returntype te wijzigen.',
+        response:
+          'Controleer lege invoer bovenaan en geef het bestaande fallback-object terug zodat aanroepers nooit extra checks nodig hebben.',
+      },
+      {
+        id: 'deep',
+        label: 'Deep Think',
+        bestFor: 'Debuggen, architectuurkeuzes en meerstaps logica',
+        description:
+          'Loopt randgevallen, afwegingen en beperkingen rustig door voordat het definitieve antwoord of de patch wordt geschreven.',
+        prompt: 'Waarom botst onze token-refresh soms wanneer twee tabbladen tegelijk actief worden?',
+        response:
+          'Beide tabbladen lezen dezelfde verlopen token voordat een van beide terugschrijft. Gebruik een single-flight lock zodat maar één refresh draait.',
+      },
+      {
+        id: 'max',
+        label: 'Max Reason',
+        bestFor: 'Complexe specs, reviews en lastige migraties',
+        description:
+          'Voor grote keuzes waar elk detail telt—met expliciete aannames en een duidelijke controlelijst.',
+        prompt: 'Geef een zero-downtime migratieplan om een veelgebruikte gebruikerskolom te hernoemen.',
+        response:
+          'Fase 1: nieuwe nullable kolom toevoegen en dubbel schrijven. Fase 2: backfill in batches. Fase 3: reads omzetten en de oude kolom opruimen.',
+      },
+      {
+        id: 'swift',
+        label: 'Swift',
+        bestFor: 'Korte herschrijvingen, snel opzoeken en vlot itereren',
+        description:
+          'Gemaakt voor tempo wanneer je directe, korte antwoorden wilt terwijl High reasoning op de achtergrond actief blijft.',
+        prompt: 'Geef drie strakkere onderwerpregels voor onze v2.4 Windows release-mail.',
+        response:
+          '1. EasyAI v2.4 is nu beschikbaar voor Windows\n2. Snellere opstart en ZIP-export in v2.4\n3. Nieuw in v2.4: vijf talen, één workspace',
+      },
+    ],
+    promptSampleLabel: 'Voorbeeldprompt',
+    compareOpenLabel: 'Vergelijk alle abonnementen',
+    compareCloseLabel: 'Verberg vergelijking',
+    compareFeatureCol: 'Onderdeel',
+    compareRows: [
+      { label: 'Maandelijks tokenlimiet', free: '100.000', pro: '1.000.000', max: '5.000.000' },
+      { label: 'Reasoning-niveau', free: 'High + fallback', pro: 'High + fallback', max: 'High + fallback' },
+      { label: 'Live HTML-, React- & SVG-Artifacts', free: 'Inbegrepen', pro: 'Inbegrepen', max: 'Inbegrepen' },
+      { label: 'Multi-file ZIP-exports', free: 'Inbegrepen', pro: 'Inbegrepen', max: 'Inbegrepen' },
+      { label: 'Web Search met bronlinks', free: 'Inbegrepen', pro: 'Inbegrepen', max: 'Inbegrepen' },
+      { label: 'Projecten & eigen instructies', free: 'Inbegrepen', pro: 'Inbegrepen', max: 'Inbegrepen' },
+      { label: 'Windows desktop sync (EasyAI.exe)', free: 'Inbegrepen', pro: 'Inbegrepen', max: 'Inbegrepen' },
+      { label: 'Talen in de interface', free: '5 talen', pro: '5 talen', max: '5 talen' },
+    ],
+    desktopFeatures: [
+      {
+        title: 'Eigen Windows-venster',
+        body: 'Houd EasyAI naast je editor open zonder te zoeken tussen losse browsertabbladen.',
+      },
+      {
+        title: 'Profiel en balans synchroon',
+        body: 'Je abonnement, chatgeschiedenis en tokenlimiet blijven gelijk met easyaicode.nl.',
+      },
+      {
+        title: 'Veilig inloggen & updates',
+        body: 'Gebruikt hetzelfde account en blijft automatisch in lijn met elke web-update.',
+      },
+    ],
     switchLanguageAria: 'Taal wisselen',
+    openWorkspace: 'Open workspace',
   },
   de: {
-    nav: { features: 'Funktionen', pricing: 'Preise', download: 'Windows', faq: 'FAQ' },
+    nav: { features: 'Funktionen', pricing: 'Preise', reviews: 'Reviews', download: 'Windows', faq: 'FAQ' },
     login: 'Anmelden',
     startFree: 'Kostenlos starten',
     kicker: 'EasyAI Free · 100.000 Tokens jeden Monat inklusive',
@@ -343,7 +604,7 @@ const COPY: Record<LandingLang, LandingCopy> = {
       {
         title: 'High Reasoning in jedem Preset',
         body: 'Balanced, Deep Think, Max Reason und Swift laufen alle mit High Reasoning und automatischem Fallback bei hoher Auslastung.',
-        detail: 'Gemini Helium · High',
+        detail: 'Immer High · Fallback',
       },
       {
         title: 'Live-Artifacts und ZIP-Downloads',
@@ -398,10 +659,119 @@ const COPY: Record<LandingLang, LandingCopy> = {
       },
     ],
     footerNote: 'Ruhiger KI-Workspace für Web und Windows.',
+    highlights: [
+      { value: '100.000', label: 'Gratis-Tokens pro Monat' },
+      { value: 'High', label: 'Reasoning in jedem Preset' },
+      { value: '5', label: 'Integrierte Sprachen' },
+      { value: 'Web & Win', label: 'Konto und Verlauf synchron' },
+    ],
+    examplesLabel: 'Für echte Aufgaben',
+    examplesTitle: 'Starte mit einer Frage, ende mit einem fertigen Ergebnis.',
+    examples: [
+      {
+        title: 'Klar formulieren',
+        body: 'Mache aus losen Notizen präzise E-Mails, Dokumentationen oder Release Notes in vier Schreibstilen.',
+        prompt: 'Formuliere aus diesen Stichpunkten eine kurze Release Note für v2.4',
+      },
+      {
+        title: 'Bauen und debuggen',
+        body: 'Prüfe Live-HTML-, React- und SVG-Artifacts direkt neben dem Chat oder behebe Fehler über mehrere Dateien.',
+        prompt: 'Erstelle eine saubere responsive Preistabelle in React und Tailwind',
+      },
+      {
+        title: 'Recherchieren mit Quellen',
+        body: 'Aktiviere die Websuche für aktuelle Fakten und prüfe jeden Quellenlink direkt unter der Antwort.',
+        prompt: 'Vergleiche die neuesten Vite-Updates mit offiziellen Quellenlinks',
+      },
+    ],
+    tryExample: 'Prompt testen',
+    closingTitle: 'Ein ruhigerer Ort zum Denken und Bauen.',
+    closingSubtitle: 'Kostenlos starten mit 100.000 Tokens pro Monat. Keine Kreditkarte nötig.',
+    closingCta: 'Kostenlos starten',
+    footerProductLabel: 'Produkt',
+    footerAccountLabel: 'Konto',
+    copyright: '© 2026 EasyAI',
+    copyCodeLabel: 'Kopieren',
+    copiedLabel: 'Kopiert',
+    presetsLabel: 'Reasoning-Presets',
+    presetsTitle: 'Wähle, wie tief EasyAI mitdenkt.',
+    presetsMeta: 'Immer High Reasoning · Fallback',
+    presetsUsePrompt: 'Diese Preset-Prompt testen',
+    presets: [
+      {
+        id: 'balanced',
+        label: 'Balanced',
+        bestFor: 'Alltags-Chats, Texte und schnelle Code-Anpassungen',
+        description:
+          'Der ruhige Standard für die meisten Aufgaben. Klare Struktur, gründliches Mitdenken und flotte Antworten ohne Ballast.',
+        prompt: 'Erweitere diesen Helper so, dass leere Arrays sicher abgefangen werden, ohne den Rückgabetyp zu ändern.',
+        response:
+          'Fange leere Eingaben direkt am Anfang ab und gib die bestehende Fallback-Struktur zurück, damit Aufrufer keinen Sonderfall brauchen.',
+      },
+      {
+        id: 'deep',
+        label: 'Deep Think',
+        bestFor: 'Debugging, Architekturfragen und mehrstufige Logik',
+        description:
+          'Prüft Randfälle, Abwägungen und Nebenbedingungen sorgfältig, bevor die finale Antwort oder der Patch entsteht.',
+        prompt: 'Warum kollidiert unser Token-Refresh manchmal, wenn zwei Tabs gleichzeitig aufwachen?',
+        response:
+          'Beide Tabs lesen dasselbe ablaufende Token, bevor einer zurückschreibt. Ein Single-Flight-Lock sorgt dafür, dass nur ein Refresh läuft.',
+      },
+      {
+        id: 'max',
+        label: 'Max Reason',
+        bestFor: 'Komplexe Specs, Reviews und anspruchsvolle Migrationen',
+        description:
+          'Für anspruchsvolle Entscheidungen, bei denen jedes Detail zählt—mit transparenten Annahmen und klaren Schritten.',
+        prompt: 'Erstelle einen Zero-Downtime-Migrationsplan zum Umbenennen einer stark genutzten Spalte.',
+        response:
+          'Phase 1: neue nullable Spalte anlegen und doppelt schreiben. Phase 2: Backfill in Batches. Phase 3: Reads umschalten und alte Spalte entfernen.',
+      },
+      {
+        id: 'swift',
+        label: 'Swift',
+        bestFor: 'Kurze Umformulierungen, schnelles Nachschlagen und Tempo',
+        description:
+          'Auf Tempo abgestimmt, wenn du knappe, direkte Antworten brauchst—mit High Reasoning im Kern.',
+        prompt: 'Gib mir drei kürzere Betreffzeilen für unsere v2.4 Windows Release-Mail.',
+        response:
+          '1. EasyAI v2.4 für Windows ist da\n2. Schnellerer Start und ZIP-Export in v2.4\n3. Neu in v2.4: fünf Sprachen, ein Workspace',
+      },
+    ],
+    promptSampleLabel: 'Beispiel-Prompt',
+    compareOpenLabel: 'Alle Tarif-Funktionen vergleichen',
+    compareCloseLabel: 'Vergleich ausblenden',
+    compareFeatureCol: 'Funktion',
+    compareRows: [
+      { label: 'Monatliches Token-Limit', free: '100.000', pro: '1.000.000', max: '5.000.000' },
+      { label: 'Reasoning-Stufe', free: 'High + Fallback', pro: 'High + Fallback', max: 'High + Fallback' },
+      { label: 'Live-HTML-, React- & SVG-Artifacts', free: 'Enthalten', pro: 'Enthalten', max: 'Enthalten' },
+      { label: 'Multi-File-ZIP-Exporte', free: 'Enthalten', pro: 'Enthalten', max: 'Enthalten' },
+      { label: 'Websuche mit Quellenlinks', free: 'Enthalten', pro: 'Enthalten', max: 'Enthalten' },
+      { label: 'Projekte & eigene Anweisungen', free: 'Enthalten', pro: 'Enthalten', max: 'Enthalten' },
+      { label: 'Windows-App-Sync (EasyAI.exe)', free: 'Enthalten', pro: 'Enthalten', max: 'Enthalten' },
+      { label: 'Sprachen in der Oberfläche', free: '5 Sprachen', pro: '5 Sprachen', max: '5 Sprachen' },
+    ],
+    desktopFeatures: [
+      {
+        title: 'Eigenes Windows-Fenster',
+        body: 'Halte EasyAI direkt neben deinem Editor offen, ohne es zwischen Browser-Tabs zu suchen.',
+      },
+      {
+        title: 'Konto und Guthaben synchron',
+        body: 'Dein Tarif, dein Verlauf und dein Token-Limit bleiben exakt mit easyaicode.nl synchron.',
+      },
+      {
+        title: 'Sicherer Login & Updates',
+        body: 'Nutzt dasselbe Konto und bleibt automatisch auf dem Stand jeder Web-Version.',
+      },
+    ],
     switchLanguageAria: 'Sprache wechseln',
+    openWorkspace: 'Workspace öffnen',
   },
   fr: {
-    nav: { features: 'Fonctions', pricing: 'Tarifs', download: 'Windows', faq: 'FAQ' },
+    nav: { features: 'Fonctions', pricing: 'Tarifs', reviews: 'Avis', download: 'Windows', faq: 'FAQ' },
     login: 'Connexion',
     startFree: 'Commencer',
     kicker: 'EasyAI Free · 100 000 tokens offerts chaque mois',
@@ -440,7 +810,7 @@ const COPY: Record<LandingLang, LandingCopy> = {
       {
         title: 'Raisonnement High sur chaque profil',
         body: 'Balanced, Deep Think, Max Reason et Swift tournent tous en raisonnement High avec bascule automatique en cas de forte charge.',
-        detail: 'Gemini Helium · High',
+        detail: 'Toujours High · Repli',
       },
       {
         title: 'Artifacts en direct et exports ZIP',
@@ -495,10 +865,119 @@ const COPY: Record<LandingLang, LandingCopy> = {
       },
     ],
     footerNote: 'Espace IA apaisé pour le web et Windows.',
+    highlights: [
+      { value: '100 000', label: 'Tokens gratuits chaque mois' },
+      { value: 'High', label: 'Raisonnement sur chaque profil' },
+      { value: '5', label: 'Langues intégrées' },
+      { value: 'Web & Win', label: 'Compte et historique synchronisés' },
+    ],
+    examplesLabel: 'Pensé pour travailler',
+    examplesTitle: 'Partez d’une idée simple, repartez avec un livrable.',
+    examples: [
+      {
+        title: 'Écrire avec clarté',
+        body: 'Transformez vos notes brutes en e-mails, docs ou notes de version précis grâce à quatre styles.',
+        prompt: 'Transforme ces notes en une note de version concise pour la v2.4',
+      },
+      {
+        title: 'Créer et déboguer',
+        body: 'Prévisualisez vos Artifacts HTML, React et SVG à côté du chat ou corrigez vos fichiers de code.',
+        prompt: 'Crée un composant de tableau de tarifs responsive en React et Tailwind',
+      },
+      {
+        title: 'Chercher avec sources',
+        body: 'Activez la recherche web pour des infos à jour et vérifiez chaque lien directement sous la réponse.',
+        prompt: 'Compare les dernières nouveautés de Vite avec des liens officiels',
+      },
+    ],
+    tryExample: 'Essayer ce prompt',
+    closingTitle: 'Un endroit plus calme pour réfléchir et créer.',
+    closingSubtitle: 'Commencez gratuitement avec 100 000 tokens par mois. Sans carte bancaire.',
+    closingCta: 'Commencer',
+    footerProductLabel: 'Produit',
+    footerAccountLabel: 'Compte',
+    copyright: '© 2026 EasyAI',
+    copyCodeLabel: 'Copier',
+    copiedLabel: 'Copié',
+    presetsLabel: 'Profils de raisonnement',
+    presetsTitle: 'Choisissez la profondeur de réflexion.',
+    presetsMeta: 'Toujours High · Repli auto',
+    presetsUsePrompt: 'Essayer ce prompt',
+    presets: [
+      {
+        id: 'balanced',
+        label: 'Balanced',
+        bestFor: 'Échanges quotidiens, rédaction et retouches de code',
+        description:
+          'Le réglage apaisé par défaut. Une structure claire, un raisonnement précis et des réponses fluides sans superflu.',
+        prompt: 'Adapte cette fonction pour gérer les tableaux vides sans changer son type de retour.',
+        response:
+          'Vérifiez le tableau vide dès le début et renvoyez le format de repli existant afin de ne pas compliquer les appels.',
+      },
+      {
+        id: 'deep',
+        label: 'Deep Think',
+        bestFor: 'Débogage, choix d’architecture et logique complexe',
+        description:
+          'Analyse les cas limites, les compromis et les contraintes avant de rédiger la réponse finale ou le correctif.',
+        prompt: 'Pourquoi notre rafraîchissement de token entre-t-il parfois en conflit entre deux onglets ?',
+        response:
+          'Les deux onglets lisent le même token expiré avant d’écrire. Ajoutez un verrou unique afin qu’un seul rafraîchissement s’exécute.',
+      },
+      {
+        id: 'max',
+        label: 'Max Reason',
+        bestFor: 'Spécifications complètes, revues et migrations délicates',
+        description:
+          'Conçu pour les problèmes exigeants où chaque détail compte, avec des hypothèses et vérifications explicites.',
+        prompt: 'Propose un plan de migration sans interruption pour renommer une colonne très sollicitée.',
+        response:
+          'Phase 1 : ajouter la nouvelle colonne et écrire en double. Phase 2 : remplir par lots. Phase 3 : basculer les lectures puis nettoyer.',
+      },
+      {
+        id: 'swift',
+        label: 'Swift',
+        bestFor: 'Reformulations courtes, recherches rapides et rythme soutenu',
+        description:
+          'Taillé pour la rapidité quand vous voulez une réponse concise et directe tout en gardant le raisonnement High.',
+        prompt: 'Propose trois objets plus courts pour notre e-mail de sortie Windows v2.4.',
+        response:
+          '1. EasyAI v2.4 est disponible sur Windows\n2. Démarrage plus rapide et export ZIP\n3. Nouveauté v2.4 : cinq langues, un espace',
+      },
+    ],
+    promptSampleLabel: 'Exemple de prompt',
+    compareOpenLabel: 'Comparer toutes les fonctionnalités',
+    compareCloseLabel: 'Masquer le tableau',
+    compareFeatureCol: 'Fonctionnalité',
+    compareRows: [
+      { label: 'Quota mensuel de tokens', free: '100 000', pro: '1 000 000', max: '5 000 000' },
+      { label: 'Niveau de raisonnement', free: 'High + repli', pro: 'High + repli', max: 'High + repli' },
+      { label: 'Artifacts HTML, React & SVG', free: 'Inclus', pro: 'Inclus', max: 'Inclus' },
+      { label: 'Exports ZIP multi-fichiers', free: 'Inclus', pro: 'Inclus', max: 'Inclus' },
+      { label: 'Recherche web avec sources', free: 'Inclus', pro: 'Inclus', max: 'Inclus' },
+      { label: 'Projets & instructions dédiées', free: 'Inclus', pro: 'Inclus', max: 'Inclus' },
+      { label: 'Synchro Windows (EasyAI.exe)', free: 'Inclus', pro: 'Inclus', max: 'Inclus' },
+      { label: 'Langues de l’interface', free: '5 langues', pro: '5 langues', max: '5 langues' },
+    ],
+    desktopFeatures: [
+      {
+        title: 'Fenêtre Windows dédiée',
+        body: 'Gardez EasyAI ouvert à côté de votre éditeur sans le perdre parmi vos onglets.',
+      },
+      {
+        title: 'Profil et solde synchronisés',
+        body: 'Votre offre, historique et solde de tokens restent alignés avec easyaicode.nl.',
+      },
+      {
+        title: 'Connexion sûre & mises à jour',
+        body: 'Utilise le même compte et suit automatiquement chaque version web.',
+      },
+    ],
     switchLanguageAria: 'Changer de langue',
+    openWorkspace: 'Ouvrir l’espace',
   },
   es: {
-    nav: { features: 'Funciones', pricing: 'Precios', download: 'Windows', faq: 'FAQ' },
+    nav: { features: 'Funciones', pricing: 'Precios', reviews: 'Reseñas', download: 'Windows', faq: 'FAQ' },
     login: 'Entrar',
     startFree: 'Empezar gratis',
     kicker: 'EasyAI Free · 100.000 tokens incluidos cada mes',
@@ -537,7 +1016,7 @@ const COPY: Record<LandingLang, LandingCopy> = {
       {
         title: 'Razonamiento High en cada modo',
         body: 'Balanced, Deep Think, Max Reason y Swift funcionan siempre con razonamiento High y respaldo automático si hay alta demanda.',
-        detail: 'Gemini Helium · High',
+        detail: 'Siempre High · Respaldo',
       },
       {
         title: 'Artifacts en vivo y descargas ZIP',
@@ -592,14 +1071,126 @@ const COPY: Record<LandingLang, LandingCopy> = {
       },
     ],
     footerNote: 'Espacio de IA tranquilo para web y Windows.',
+    highlights: [
+      { value: '100.000', label: 'Tokens gratis cada mes' },
+      { value: 'High', label: 'Razonamiento en cada modo' },
+      { value: '5', label: 'Idiomas integrados' },
+      { value: 'Web y Win', label: 'Cuenta e historial sincronizados' },
+    ],
+    examplesLabel: 'Hecho para trabajar',
+    examplesTitle: 'Empieza con una pregunta y termina con algo útil.',
+    examples: [
+      {
+        title: 'Escribe con claridad',
+        body: 'Convierte notas rápidas en correos, documentación o notas de versión con cuatro tonos distintos.',
+        prompt: 'Convierte estas notas en una nota de versión breve para la v2.4',
+      },
+      {
+        title: 'Crea y depura código',
+        body: 'Previsualiza Artifacts HTML, React y SVG junto al chat o corrige problemas entre varios archivos.',
+        prompt: 'Crea un componente de precios adaptable en React y Tailwind',
+      },
+      {
+        title: 'Investiga con fuentes',
+        body: 'Activa la búsqueda web para datos actuales y revisa cada enlace verificado bajo la respuesta.',
+        prompt: 'Compara las últimas novedades de Vite con enlaces oficiales',
+      },
+    ],
+    tryExample: 'Probar este prompt',
+    closingTitle: 'Un lugar más tranquilo para pensar y crear.',
+    closingSubtitle: 'Empieza gratis con 100.000 tokens al mes. Sin tarjeta de crédito.',
+    closingCta: 'Empezar gratis',
+    footerProductLabel: 'Producto',
+    footerAccountLabel: 'Cuenta',
+    copyright: '© 2026 EasyAI',
+    copyCodeLabel: 'Copiar',
+    copiedLabel: 'Copiado',
+    presetsLabel: 'Modos de razonamiento',
+    presetsTitle: 'Elige qué tan profundo piensa EasyAI.',
+    presetsMeta: 'Siempre High · Respaldo auto',
+    presetsUsePrompt: 'Probar este prompt',
+    presets: [
+      {
+        id: 'balanced',
+        label: 'Balanced',
+        bestFor: 'Chats diarios, redacción y cambios rápidos de código',
+        description:
+          'El modo equilibrado por defecto. Estructura clara, buen análisis y respuestas ágiles sin relleno.',
+        prompt: 'Ajusta esta función para manejar arreglos vacíos sin cambiar el tipo de retorno.',
+        response:
+          'Comprueba el arreglo vacío al inicio y devuelve la estructura de respaldo actual para evitar condicionales extra en quien la llama.',
+      },
+      {
+        id: 'deep',
+        label: 'Deep Think',
+        bestFor: 'Depuración, arquitectura y lógica de varios pasos',
+        description:
+          'Evalúa casos límite, compensaciones y restricciones con calma antes de entregar la respuesta final.',
+        prompt: '¿Por qué falla a veces la renovación del token cuando dos pestañas vuelven a estar activas?',
+        response:
+          'Ambas pestañas leen el mismo token caducado antes de escribir. Añade un bloqueo único para que solo se ejecute una renovación.',
+      },
+      {
+        id: 'max',
+        label: 'Max Reason',
+        bestFor: 'Especificaciones largas, revisiones y migraciones delicadas',
+        description:
+          'Pensado para problemas complejos donde cada detalle importa, haciendo explícitos supuestos y verificaciones.',
+        prompt: 'Resume un plan de migración sin interrupciones para renombrar una columna muy consultada.',
+        response:
+          'Fase 1: crear la nueva columna y escribir en ambas. Fase 2: rellenar por lotes. Fase 3: cambiar lecturas y retirar la antigua.',
+      },
+      {
+        id: 'swift',
+        label: 'Swift',
+        bestFor: 'Ediciones breves, consultas rápidas y ritmo ágil',
+        description:
+          'Ajustado para ir directo al grano cuando quieres velocidad sin renunciar al razonamiento High.',
+        prompt: 'Dame tres asuntos más breves para nuestro correo de lanzamiento Windows v2.4.',
+        response:
+          '1. EasyAI v2.4 ya está en Windows\n2. Inicio más rápido y exportación ZIP en v2.4\n3. Nuevo en v2.4: cinco idiomas, un espacio',
+      },
+    ],
+    promptSampleLabel: 'Prompt de ejemplo',
+    compareOpenLabel: 'Comparar todas las funciones',
+    compareCloseLabel: 'Ocultar comparación',
+    compareFeatureCol: 'Función',
+    compareRows: [
+      { label: 'Límite mensual de tokens', free: '100.000', pro: '1.000.000', max: '5.000.000' },
+      { label: 'Nivel de razonamiento', free: 'High + respaldo', pro: 'High + respaldo', max: 'High + respaldo' },
+      { label: 'Artifacts HTML, React y SVG', free: 'Incluido', pro: 'Incluido', max: 'Incluido' },
+      { label: 'Exportación ZIP multiarchivo', free: 'Incluido', pro: 'Incluido', max: 'Incluido' },
+      { label: 'Búsqueda web con fuentes', free: 'Incluido', pro: 'Incluido', max: 'Incluido' },
+      { label: 'Proyectos e instrucciones', free: 'Incluido', pro: 'Incluido', max: 'Incluido' },
+      { label: 'Sincronización Windows (.exe)', free: 'Incluido', pro: 'Incluido', max: 'Incluido' },
+      { label: 'Idiomas de interfaz', free: '5 idiomas', pro: '5 idiomas', max: '5 idiomas' },
+    ],
+    desktopFeatures: [
+      {
+        title: 'Ventana propia en Windows',
+        body: 'Mantén EasyAI junto a tu editor sin perderlo entre pestañas del navegador.',
+      },
+      {
+        title: 'Perfil y saldo sincronizados',
+        body: 'Tu plan, historial y cuota mensual coinciden automáticamente con easyaicode.nl.',
+      },
+      {
+        title: 'Acceso seguro y actualizaciones',
+        body: 'Usa la misma cuenta y permanece alineado con cada versión web.',
+      },
+    ],
     switchLanguageAria: 'Cambiar idioma',
+    openWorkspace: 'Abrir espacio',
   },
 };
 
 export const LandingPage: React.FC<LandingPageProps> = ({
   initialLanguage = 'en',
+  isSignedIn = false,
   onLanguageChange,
   onOpenAuth,
+  onOpenWorkspace,
+  onOpenReviews,
   onSubmitPrompt,
   onOpenDownloads,
 }) => {
@@ -607,7 +1198,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   const [langMenuOpen, setLangMenuOpen] = useState(false);
   const langMenuRef = useRef<HTMLDivElement | null>(null);
   const [prompt, setPrompt] = useState('');
+  const promptInputRef = useRef<HTMLInputElement | null>(null);
   const [previewTab, setPreviewTab] = useState<PreviewTab>('artifact');
+  const [presetTab, setPresetTab] = useState<PresetTab>('balanced');
+  const [showCompare, setShowCompare] = useState(false);
+  const [copiedDemo, setCopiedDemo] = useState(false);
   const [demoCount, setDemoCount] = useState(0);
   const [billing, setBilling] = useState<'monthly' | 'annual'>('monthly');
   const [openFaq, setOpenFaq] = useState<number | null>(0);
@@ -707,19 +1302,49 @@ export const LandingPage: React.FC<LandingPageProps> = ({
     onLanguageChange?.(next);
   };
 
+  const handlePrimaryAction = () => {
+    if (isSignedIn && onOpenWorkspace) {
+      onOpenWorkspace();
+      return;
+    }
+    onOpenAuth('signup');
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = prompt.trim();
     if (!cleaned) {
-      onOpenAuth('signup');
+      handlePrimaryAction();
       return;
     }
     onSubmitPrompt(cleaned);
   };
 
+  const handleTryPrompt = (sample: string) => {
+    setPrompt(sample);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.setTimeout(() => {
+      promptInputRef.current?.focus();
+    }, 360);
+  };
+
+  const handleCopyDemoCode = async () => {
+    const snippet = `export function CounterCard() {\n  const [count, setCount] = useState(${demoCount});\n  return (\n    <button onClick={() => setCount(c => c + 1)}>\n      Clicks: {count}\n    </button>\n  );\n}`;
+    try {
+      await navigator.clipboard.writeText(snippet);
+      setCopiedDemo(true);
+      window.setTimeout(() => setCopiedDemo(false), 1600);
+    } catch {
+      // Clipboard may be blocked inside restricted sandboxes
+    }
+  };
+
+  const activePreset = t.presets.find((p) => p.id === presetTab) || t.presets[0];
+
   const navItems: Array<{ id: NavSection; label: string }> = [
     { id: 'features', label: t.nav.features },
     { id: 'pricing', label: t.nav.pricing },
+    { id: 'reviews', label: t.nav.reviews },
     { id: 'download', label: t.nav.download },
     { id: 'faq', label: t.nav.faq },
   ];
@@ -770,6 +1395,18 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               >
                 {navItems.map((item) => {
                   const isActive = activeNav === item.id;
+                  if (item.id === 'reviews') {
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={onOpenReviews}
+                        className="relative px-4 py-1.5 rounded-full text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 text-[#9CA3AF] hover:text-[#E5E7EB] cursor-pointer"
+                      >
+                        <span className="relative z-10">{item.label}</span>
+                      </button>
+                    );
+                  }
                   return (
                     <a
                       key={item.id}
@@ -857,26 +1494,39 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   </AnimatePresence>
                 </div>
 
-                <span className="w-px h-4 bg-white/[0.09] mx-0.5" aria-hidden="true" />
 
-                <motion.button
-                  type="button"
-                  whileTap={{ scale: 0.97 }}
-                  onClick={() => onOpenAuth('login')}
-                  className="h-9 px-3.5 rounded-lg text-[13.5px] font-medium text-[#E5E7EB] hover:text-white hover:bg-white/[0.06] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  {t.login}
-                </motion.button>
+                {isSignedIn && onOpenWorkspace ? (
+                  <motion.button
+                    type="button"
+                    whileTap={{ scale: 0.97 }}
+                    onClick={onOpenWorkspace}
+                    className="group inline-flex items-center gap-1.5 h-9 px-4 rounded-lg text-[13.5px] font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <span>{t.openWorkspace}</span>
+                    <ArrowRight className="w-3.5 h-3.5 transition-transform duration-200 group-hover:translate-x-0.5" />
+                  </motion.button>
+                ) : (
+                  <>
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.97 }}
+                      onClick={() => onOpenAuth('login')}
+                      className="h-9 px-3.5 rounded-lg text-[13.5px] font-medium text-[#E5E7EB] hover:text-white hover:bg-white/[0.06] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {t.login}
+                    </motion.button>
 
-                <motion.button
-                  type="button"
-                  whileTap={{ scale: 0.97 }}
-                  onClick={() => onOpenAuth('signup')}
-                  className="group inline-flex items-center gap-1.5 h-9 px-4 rounded-lg text-[13.5px] font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <span>{t.startFree}</span>
-                  <ArrowRight className="w-3.5 h-3.5 transition-transform duration-200 group-hover:translate-x-0.5" />
-                </motion.button>
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.97 }}
+                      onClick={() => onOpenAuth('signup')}
+                      className="group inline-flex items-center gap-1.5 h-9 px-4 rounded-lg text-[13.5px] font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <span>{t.startFree}</span>
+                      <ArrowRight className="w-3.5 h-3.5 transition-transform duration-200 group-hover:translate-x-0.5" />
+                    </motion.button>
+                  </>
+                )}
               </div>
 
               {/* Mobile Menu Button */}
@@ -941,26 +1591,43 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 >
                   <div className="px-5 py-4 space-y-3.5">
                     <div className="flex flex-col gap-1 text-sm text-[#D1D5DB]">
-                      {navItems.map((item, idx) => (
-                        <motion.a
-                          key={item.id}
-                          href={`#${item.id}`}
-                          initial={{ opacity: 0, x: -8 }}
-                          animate={{ opacity: 1, x: 0 }}
-                          transition={{ delay: idx * 0.04, duration: 0.2 }}
-                          onClick={() => {
-                            setActiveNav(item.id);
-                            setMobileMenuOpen(false);
-                          }}
-                          className={`px-3 py-2 rounded-lg transition-colors ${
-                            activeNav === item.id
-                              ? 'bg-white/[0.06] text-[#F4F3EF]'
-                              : 'hover:bg-white/[0.04]'
-                          }`}
-                        >
-                          {item.label}
-                        </motion.a>
-                      ))}
+                      {navItems.map((item, idx) =>
+                        item.id === 'reviews' ? (
+                          <motion.button
+                            key={item.id}
+                            type="button"
+                            initial={{ opacity: 0, x: -8 }}
+                            animate={{ opacity: 1, x: 0 }}
+                            transition={{ delay: idx * 0.04, duration: 0.2 }}
+                            onClick={() => {
+                              setMobileMenuOpen(false);
+                              onOpenReviews();
+                            }}
+                            className="text-left px-3 py-2 rounded-lg transition-colors hover:bg-white/[0.04] cursor-pointer"
+                          >
+                            {item.label}
+                          </motion.button>
+                        ) : (
+                          <motion.a
+                            key={item.id}
+                            href={`#${item.id}`}
+                            initial={{ opacity: 0, x: -8 }}
+                            animate={{ opacity: 1, x: 0 }}
+                            transition={{ delay: idx * 0.04, duration: 0.2 }}
+                            onClick={() => {
+                              setActiveNav(item.id);
+                              setMobileMenuOpen(false);
+                            }}
+                            className={`px-3 py-2 rounded-lg transition-colors ${
+                              activeNav === item.id
+                                ? 'bg-white/[0.06] text-[#F4F3EF]'
+                                : 'hover:bg-white/[0.04]'
+                            }`}
+                          >
+                            {item.label}
+                          </motion.a>
+                        )
+                      )}
                     </div>
 
                     <div className="pt-3 border-t border-white/[0.08] space-y-2.5">
@@ -986,26 +1653,41 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                       </div>
 
                       <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMobileMenuOpen(false);
-                            onOpenAuth('login');
-                          }}
-                          className="flex-1 h-10 rounded-lg border border-white/[0.12] text-sm font-medium text-[#F4F3EF] cursor-pointer"
-                        >
-                          {t.login}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMobileMenuOpen(false);
-                            onOpenAuth('signup');
-                          }}
-                          className="flex-1 h-10 rounded-lg text-sm font-medium text-white bg-[#2563EB] cursor-pointer"
-                        >
-                          {t.startFree}
-                        </button>
+                        {isSignedIn && onOpenWorkspace ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMobileMenuOpen(false);
+                              onOpenWorkspace();
+                            }}
+                            className="flex-1 h-10 rounded-lg text-sm font-medium text-white bg-[#2563EB] cursor-pointer"
+                          >
+                            {t.openWorkspace}
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMobileMenuOpen(false);
+                                onOpenAuth('login');
+                              }}
+                              className="flex-1 h-10 rounded-lg border border-white/[0.12] text-sm font-medium text-[#F4F3EF] cursor-pointer"
+                            >
+                              {t.login}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMobileMenuOpen(false);
+                                onOpenAuth('signup');
+                              }}
+                              className="flex-1 h-10 rounded-lg text-sm font-medium text-white bg-[#2563EB] cursor-pointer"
+                            >
+                              {t.startFree}
+                            </button>
+                          </>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1064,6 +1746,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   >
                     <div className="flex items-center gap-2.5">
                       <input
+                        ref={promptInputRef}
                         type="text"
                         value={prompt}
                         onChange={(e) => setPrompt(e.target.value)}
@@ -1181,9 +1864,33 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                                   <FileCode2 className="w-3.5 h-3.5 text-[#9CA3AF]" />
                                   <span>CounterCard.tsx</span>
                                 </div>
-                                <span className="font-mono-tabular text-[11px] text-[#8B8F9A]">
-                                  React · Live
-                                </span>
+                                <div className="flex items-center gap-3">
+                                  <span className="font-mono-tabular text-[11px] text-[#8B8F9A]">
+                                    React · Live
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleCopyDemoCode()}
+                                    className={`inline-flex items-center gap-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                                      copiedDemo
+                                        ? 'text-[#34D399]'
+                                        : 'text-[#8B8F9A] hover:text-[#F4F3EF]'
+                                    }`}
+                                    aria-label={copiedDemo ? t.copiedLabel : t.copyCodeLabel}
+                                  >
+                                    {copiedDemo ? (
+                                      <>
+                                        <Check className="w-3 h-3" />
+                                        <span>{t.copiedLabel}</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Copy className="w-3 h-3" />
+                                        <span>{t.copyCodeLabel}</span>
+                                      </>
+                                    )}
+                                  </button>
+                                </div>
                               </div>
                               <pre className="font-mono-tabular text-[12px] leading-relaxed text-[#CBD5E1] overflow-x-auto">
 {`export function CounterCard() {
@@ -1323,6 +2030,31 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             </div>
           </section>
 
+          {/* Quiet Key Highlights — ultra-clean unboxed horizontal summary */}
+          <section
+            aria-label="Workspace highlights"
+            className="max-w-[1200px] mx-auto px-5 sm:px-8"
+          >
+            <motion.div
+              initial={{ opacity: 0, y: 12 }}
+              whileInView={{ opacity: 1, y: 0 }}
+              viewport={{ once: true, amount: 0.3 }}
+              transition={{ duration: 0.45, ease: EASE_OUT_EXPO }}
+              className="grid grid-cols-2 lg:grid-cols-4 border-t border-white/[0.07] py-8 sm:py-9 gap-y-6 gap-x-8"
+            >
+              {t.highlights.map((item, idx) => (
+                <div key={`${lang}-hl-${idx}`} className="space-y-1">
+                  <p className="text-[19px] sm:text-[21px] font-semibold tracking-[-0.02em] text-[#F4F3EF] tabular-nums leading-tight">
+                    {item.value}
+                  </p>
+                  <p className="text-[13px] text-[#8B8F9A] leading-snug">
+                    {item.label}
+                  </p>
+                </div>
+              ))}
+            </motion.div>
+          </section>
+
           {/* Features — crisp icon pictograms with clean straight hairline rows */}
           <section
             id="features"
@@ -1361,8 +2093,8 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     className="group py-7 px-3 -mx-3 hover:bg-white/[0.022] transition-colors grid grid-cols-1 md:grid-cols-12 gap-4 md:gap-6 items-start md:items-center"
                   >
                     <div className="md:col-span-1">
-                      <div className="w-10 h-10 rounded-xl border border-white/[0.1] bg-[#16181D] text-[#C5C7CE] flex items-center justify-center transition-[border-color,background-color,color,transform] duration-200 group-hover:border-[#2563EB]/45 group-hover:bg-[#2563EB]/10 group-hover:text-[#60A5FA] group-hover:scale-[1.04]">
-                        <Icon className="w-[18px] h-[18px]" strokeWidth={1.75} />
+                      <div className="w-10 h-10 rounded-xl border border-white/[0.08] bg-[#14161B] text-[#C5C7CE] flex items-center justify-center transition-[border-color,background-color,color,transform] duration-200 group-hover:border-[#2563EB]/40 group-hover:bg-[#2563EB]/10 group-hover:text-[#60A5FA] group-hover:scale-[1.03]">
+                        <Icon className="w-[18px] h-[18px]" strokeWidth={1.65} />
                       </div>
                     </div>
                     <div className="md:col-span-4">
@@ -1377,6 +2109,180 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                       {item.detail}
                     </div>
                   </motion.div>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Reasoning Presets — calm interactive underline switcher */}
+          <section
+            aria-labelledby="presets-heading"
+            className="max-w-[1200px] mx-auto px-5 sm:px-8 py-20 border-t border-white/[0.08]"
+          >
+            <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 mb-10">
+              <div className="max-w-xl space-y-2.5">
+                <p className="text-xs font-medium text-[#9CA3AF]">{t.presetsLabel}</p>
+                <h2
+                  id="presets-heading"
+                  className="font-editorial text-3xl sm:text-4xl font-medium tracking-[-0.02em] text-[#F4F3EF]"
+                  style={{ textWrap: 'balance' }}
+                >
+                  {t.presetsTitle}
+                </h2>
+              </div>
+              <p className="font-mono-tabular text-xs text-[#7A7F8B] whitespace-nowrap">
+                {t.presetsMeta}
+              </p>
+            </div>
+
+            <div
+              role="tablist"
+              aria-label={t.presetsLabel}
+              className="flex items-center gap-6 sm:gap-8 border-b border-white/[0.08] overflow-x-auto no-scrollbar"
+            >
+              {t.presets.map((preset) => {
+                const isActive = preset.id === presetTab;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    onClick={() => setPresetTab(preset.id)}
+                    className={`relative pb-3.5 text-[14px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      isActive ? 'text-[#F4F3EF]' : 'text-[#8B8F9A] hover:text-[#D1D5DB]'
+                    }`}
+                  >
+                    {preset.label}
+                    {isActive && (
+                      <motion.span
+                        layoutId="presetUnderlineIndicator"
+                        transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+                        className="absolute left-0 right-0 -bottom-px h-[2px] bg-[#2563EB]"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="pt-9">
+              <AnimatePresence mode="wait">
+                <motion.div
+                  key={`${lang}-preset-${activePreset.id}`}
+                  initial={{ opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -8 }}
+                  transition={{ duration: 0.24, ease: EASE_OUT_EXPO }}
+                  className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-start"
+                >
+                  <div className="lg:col-span-5 space-y-4">
+                    <p className="text-xs font-medium text-[#8B95A7]">{activePreset.bestFor}</p>
+                    <p className="text-[15.5px] leading-relaxed text-[#C5C7CE] max-w-[44ch]">
+                      {activePreset.description}
+                    </p>
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleTryPrompt(activePreset.prompt)}
+                        className="group inline-flex items-center gap-1.5 text-[13.5px] font-medium text-[#E5E7EB] hover:text-white underline decoration-white/20 underline-offset-4 hover:decoration-white/50 transition-colors cursor-pointer"
+                      >
+                        <span>{t.presetsUsePrompt}</span>
+                        <ArrowRight className="w-3.5 h-3.5 transition-transform duration-200 group-hover:translate-x-0.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="lg:col-span-7 space-y-4 lg:pl-8 lg:border-l lg:border-white/[0.08]">
+                    <div className="space-y-1.5">
+                      <p className="text-[11.5px] text-[#7A7F8B]">{t.promptSampleLabel}</p>
+                      <p className="text-[14.5px] font-medium text-[#F4F3EF]">
+                        “{activePreset.prompt}”
+                      </p>
+                    </div>
+                    <div className="pt-4 border-t border-white/[0.07] space-y-1.5">
+                      <div className="flex items-center gap-2 text-[11.5px] text-[#8B95A7]">
+                        <EasyMark size={14} />
+                        <span>EasyAI · {activePreset.label}</span>
+                      </div>
+                      <p className="text-[14.5px] leading-relaxed text-[#B8BCC6] whitespace-pre-line">
+                        {activePreset.response}
+                      </p>
+                    </div>
+                  </div>
+                </motion.div>
+              </AnimatePresence>
+            </div>
+          </section>
+
+          {/* Made for real work — clean open 3-column editorial examples */}
+          <section
+            aria-labelledby="examples-heading"
+            className="max-w-[1200px] mx-auto px-5 sm:px-8 py-20 border-t border-white/[0.08]"
+          >
+            <motion.div
+              initial={{ opacity: 0, y: 16 }}
+              whileInView={{ opacity: 1, y: 0 }}
+              viewport={{ once: true, amount: 0.3 }}
+              transition={{ duration: 0.5, ease: EASE_OUT_EXPO }}
+              className="max-w-xl mb-14 space-y-2.5"
+            >
+              <p className="text-xs font-medium text-[#9CA3AF]">{t.examplesLabel}</p>
+              <h2
+                id="examples-heading"
+                className="font-editorial text-3xl sm:text-4xl font-medium tracking-[-0.02em] text-[#F4F3EF]"
+                style={{ textWrap: 'balance' }}
+              >
+                {t.examplesTitle}
+              </h2>
+            </motion.div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-10 lg:gap-12">
+              {t.examples.map((item, idx) => {
+                const ExampleIcon = EXAMPLE_ICONS[idx] || PenLine;
+                return (
+                  <motion.article
+                    key={`${lang}-example-${idx}`}
+                    initial={{ opacity: 0, y: 16 }}
+                    whileInView={{ opacity: 1, y: 0 }}
+                    viewport={{ once: true, amount: 0.25 }}
+                    transition={{
+                      duration: 0.45,
+                      delay: idx * 0.06,
+                      ease: EASE_OUT_EXPO,
+                    }}
+                    className="group pt-6 border-t border-white/[0.09] flex flex-col justify-between gap-6"
+                  >
+                    <div className="space-y-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="w-9 h-9 rounded-xl border border-white/[0.08] bg-[#14161B] text-[#C5C7CE] flex items-center justify-center transition-[border-color,background-color,color,transform] duration-200 group-hover:border-[#2563EB]/40 group-hover:bg-[#2563EB]/10 group-hover:text-[#60A5FA] group-hover:scale-[1.03]">
+                          <ExampleIcon className="w-[17px] h-[17px]" strokeWidth={1.65} />
+                        </div>
+                        <span className="font-mono-tabular text-xs text-[#6B7280]">
+                          0{idx + 1}
+                        </span>
+                      </div>
+                      <div className="space-y-2.5">
+                        <h3 className="font-editorial text-2xl font-medium tracking-[-0.015em] text-[#F4F3EF]">
+                          {item.title}
+                        </h3>
+                        <p className="text-[15px] leading-relaxed text-[#9CA3AF]">
+                          {item.body}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() => handleTryPrompt(item.prompt)}
+                        className="group/btn inline-flex items-center gap-1.5 text-[13.5px] font-medium text-[#E5E7EB] hover:text-white underline decoration-white/20 underline-offset-4 hover:decoration-white/50 transition-colors cursor-pointer"
+                      >
+                        <span>{t.tryExample}</span>
+                        <ArrowRight className="w-3.5 h-3.5 transition-transform duration-200 group-hover/btn:translate-x-0.5" />
+                      </button>
+                    </div>
+                  </motion.article>
                 );
               })}
             </div>
@@ -1452,8 +2358,8 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     whileHover={{ y: -3 }}
                     className={`rounded-2xl border p-7 flex flex-col justify-between gap-7 transition-colors ${
                       isPro
-                        ? 'border-[#2563EB]/60 bg-[#16181D] hover:border-[#2563EB]/85'
-                        : 'border-white/[0.09] bg-[#14161B] hover:border-white/[0.16]'
+                        ? 'border-[#2563EB]/45 bg-[#151820] hover:border-[#2563EB]/75'
+                        : 'border-white/[0.08] bg-[#14161B] hover:border-white/[0.15]'
                     }`}
                   >
                     <div className="space-y-4">
@@ -1504,7 +2410,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     <motion.button
                       type="button"
                       whileTap={{ scale: 0.98 }}
-                      onClick={() => onOpenAuth('signup')}
+                      onClick={handlePrimaryAction}
                       className={`w-full h-10 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
                         isPro
                           ? 'bg-[#2563EB] hover:bg-[#1D4ED8] text-white'
@@ -1517,9 +2423,69 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 );
               })}
             </div>
+
+            {/* Collapsible Plan Comparison Matrix */}
+            <div className="mt-10 pt-6 border-t border-white/[0.07]">
+              <div className="flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => setShowCompare((v) => !v)}
+                  aria-expanded={showCompare}
+                  className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[#9CA3AF] hover:text-[#F4F3EF] transition-colors cursor-pointer"
+                >
+                  <span>{showCompare ? t.compareCloseLabel : t.compareOpenLabel}</span>
+                  <ChevronDown
+                    className={`w-4 h-4 transition-transform duration-200 ${
+                      showCompare ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <AnimatePresence initial={false}>
+                {showCompare && (
+                  <motion.div
+                    initial={{ height: 0, opacity: 0 }}
+                    animate={{ height: 'auto', opacity: 1 }}
+                    exit={{ height: 0, opacity: 0 }}
+                    transition={{ duration: 0.28, ease: EASE_OUT_EXPO }}
+                    className="overflow-hidden"
+                  >
+                    <div className="pt-8 overflow-x-auto">
+                      <table className="w-full text-left border-collapse min-w-[540px]">
+                        <thead>
+                          <tr className="border-b border-white/[0.1] text-xs font-medium text-[#8B8F9A]">
+                            <th className="py-3 pr-4 font-medium w-[46%]">{t.compareFeatureCol}</th>
+                            <th className="py-3 px-3 font-medium text-[#E5E7EB]">Free</th>
+                            <th className="py-3 px-3 font-medium text-[#60A5FA]">Pro</th>
+                            <th className="py-3 pl-3 font-medium text-[#E5E7EB]">Max</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/[0.07] text-[13.5px]">
+                          {t.compareRows.map((row) => (
+                            <tr key={row.label} className="hover:bg-white/[0.015] transition-colors">
+                              <td className="py-3.5 pr-4 text-[#C5C7CE]">{row.label}</td>
+                              <td className="py-3.5 px-3 text-[#9CA3AF] font-mono-tabular text-[12.5px]">
+                                {row.free}
+                              </td>
+                              <td className="py-3.5 px-3 text-[#F4F3EF] font-mono-tabular text-[12.5px]">
+                                {row.pro}
+                              </td>
+                              <td className="py-3.5 pl-3 text-[#9CA3AF] font-mono-tabular text-[12.5px]">
+                                {row.max}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
           </section>
 
-          {/* Windows Desktop section */}
+          {/* Windows Desktop section — calm 2-column editorial split */}
           <section
             id="download"
             className="max-w-[1200px] mx-auto px-5 sm:px-8 py-20 border-t border-white/[0.08]"
@@ -1529,51 +2495,75 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               whileInView={{ opacity: 1, y: 0 }}
               viewport={{ once: true, amount: 0.3 }}
               transition={{ duration: 0.5, ease: EASE_OUT_EXPO }}
-              className="flex flex-col lg:flex-row lg:items-center justify-between gap-8"
+              className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-14 items-start"
             >
-              <div className="space-y-2.5 max-w-xl">
-                <p className="text-xs font-medium text-[#9CA3AF]">{t.downloadLabel}</p>
-                <h2
-                  className="font-editorial text-2xl sm:text-3xl font-medium tracking-[-0.02em] text-[#F4F3EF]"
-                  style={{ textWrap: 'balance' }}
-                >
-                  {t.downloadTitle}
-                </h2>
-                <p className="text-[15px] text-[#9CA3AF] leading-relaxed">{t.downloadBody}</p>
-                <p className="text-xs text-[#7A7F8B]">{t.downloadMeta}</p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-3 shrink-0">
-                {desktopInfo.available && desktopInfo.url ? (
-                  <motion.a
-                    whileTap={{ scale: 0.97 }}
-                    href={desktopInfo.url}
-                    download={desktopInfo.filename}
-                    className="inline-flex items-center gap-2 h-11 px-5 rounded-xl text-sm font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] transition-colors whitespace-nowrap shrink-0"
+              <div className="lg:col-span-6 space-y-5">
+                <div className="space-y-2.5 max-w-lg">
+                  <p className="text-xs font-medium text-[#9CA3AF]">{t.downloadLabel}</p>
+                  <h2
+                    className="font-editorial text-3xl sm:text-4xl font-medium tracking-[-0.02em] text-[#F4F3EF]"
+                    style={{ textWrap: 'balance' }}
                   >
-                    <Download className="w-4 h-4" />
-                    <span>{t.downloadReady}</span>
-                  </motion.a>
-                ) : (
+                    {t.downloadTitle}
+                  </h2>
+                  <p className="text-[15px] text-[#9CA3AF] leading-relaxed">{t.downloadBody}</p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 pt-1">
+                  {desktopInfo.available && desktopInfo.url ? (
+                    <motion.a
+                      whileTap={{ scale: 0.97 }}
+                      href={desktopInfo.url}
+                      download={desktopInfo.filename}
+                      className="inline-flex items-center gap-2 h-11 px-5 rounded-xl text-sm font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>{t.downloadReady}</span>
+                    </motion.a>
+                  ) : (
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.97 }}
+                      onClick={onOpenDownloads}
+                      className="inline-flex items-center gap-2 h-11 px-5 rounded-xl text-sm font-medium text-[#F4F3EF] border border-white/[0.14] hover:bg-white/[0.06] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>{t.downloadFallback}</span>
+                    </motion.button>
+                  )}
                   <motion.button
                     type="button"
                     whileTap={{ scale: 0.97 }}
-                    onClick={onOpenDownloads}
-                    className="inline-flex items-center gap-2 h-11 px-5 rounded-xl text-sm font-medium text-[#F4F3EF] border border-white/[0.14] hover:bg-white/[0.06] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    onClick={handlePrimaryAction}
+                    className="group inline-flex items-center gap-2 h-11 px-4 rounded-xl text-sm font-medium text-[#9CA3AF] hover:text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <Download className="w-4 h-4" />
-                    <span>{t.downloadFallback}</span>
+                    <span>{isSignedIn ? t.openWorkspace : t.startFree}</span>
+                    <ArrowRight className="w-4 h-4 transition-transform duration-200 group-hover:translate-x-0.5" />
                   </motion.button>
-                )}
-                <motion.button
-                  type="button"
-                  whileTap={{ scale: 0.97 }}
-                  onClick={() => onOpenAuth('signup')}
-                  className="group inline-flex items-center gap-2 h-11 px-4 rounded-xl text-sm font-medium text-[#9CA3AF] hover:text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <span>{t.startFree}</span>
-                  <ArrowRight className="w-4 h-4 transition-transform duration-200 group-hover:translate-x-0.5" />
-                </motion.button>
+                </div>
+
+                <p className="text-xs text-[#7A7F8B]">{t.downloadMeta}</p>
+              </div>
+
+              <div className="lg:col-span-6 divide-y divide-white/[0.08] border-y border-white/[0.08]">
+                {t.desktopFeatures.map((item, idx) => {
+                  const Icon = DESKTOP_ICONS[idx] || Laptop;
+                  return (
+                    <div key={`${lang}-df-${idx}`} className="py-5 flex items-start gap-4">
+                      <div className="w-9 h-9 rounded-xl border border-white/[0.08] bg-[#14161B] text-[#C5C7CE] flex items-center justify-center shrink-0 mt-0.5">
+                        <Icon className="w-[16px] h-[16px]" strokeWidth={1.65} />
+                      </div>
+                      <div className="space-y-1">
+                        <h3 className="text-[15.5px] font-semibold text-[#F4F3EF]">
+                          {item.title}
+                        </h3>
+                        <p className="text-[14px] text-[#9CA3AF] leading-relaxed">
+                          {item.body}
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </motion.div>
           </section>
@@ -1650,36 +2640,166 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               </motion.div>
             </div>
           </section>
+          {/* Quiet Open Editorial Closing Band */}
+          <section className="max-w-[1200px] mx-auto px-5 sm:px-8 py-20 lg:py-24 border-t border-white/[0.08]">
+            <motion.div
+              initial={{ opacity: 0, y: 16 }}
+              whileInView={{ opacity: 1, y: 0 }}
+              viewport={{ once: true, amount: 0.3 }}
+              transition={{ duration: 0.5, ease: EASE_OUT_EXPO }}
+              className="flex flex-col md:flex-row md:items-end justify-between gap-8"
+            >
+              <div className="space-y-3 max-w-xl">
+                <h2
+                  className="font-editorial text-3xl sm:text-[42px] font-medium tracking-[-0.025em] leading-[1.1] text-[#F4F3EF]"
+                  style={{ textWrap: 'balance' }}
+                >
+                  {t.closingTitle}
+                </h2>
+                <p className="text-[15.5px] text-[#9CA3AF] leading-relaxed">
+                  {t.closingSubtitle}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 shrink-0">
+                <motion.button
+                  type="button"
+                  whileTap={{ scale: 0.97 }}
+                  onClick={handlePrimaryAction}
+                  className="group inline-flex items-center gap-2 h-11 px-6 rounded-xl text-sm font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <span>{isSignedIn ? t.openWorkspace : t.closingCta}</span>
+                  <ArrowRight className="w-4 h-4 transition-transform duration-200 group-hover:translate-x-0.5" />
+                </motion.button>
+                {!isSignedIn && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenAuth('login')}
+                    className="h-11 px-4 rounded-xl text-sm font-medium text-[#9CA3AF] hover:text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {t.login}
+                  </button>
+                )}
+              </div>
+            </motion.div>
+          </section>
         </main>
 
-        {/* Quiet Footer */}
-        <footer className="border-t border-white/[0.08] bg-[#0E1014]">
-          <div className="max-w-[1200px] mx-auto px-5 sm:px-8 py-9 flex flex-col sm:flex-row sm:items-center justify-between gap-5">
-            <div className="flex items-center gap-2.5 text-sm text-[#9CA3AF]">
-              <EasyMark size={20} />
-              <span className="font-medium text-[#F4F3EF]">EasyAI</span>
-              <span aria-hidden="true">·</span>
-              <span className="text-xs">{t.footerNote}</span>
+        {/* Quiet 2-Row Editorial Footer */}
+        <footer className="border-t border-white/[0.08] bg-[#0C0E12]">
+          <div className="max-w-[1200px] mx-auto px-5 sm:px-8 pt-12 pb-8 space-y-10">
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-10">
+              <div className="md:col-span-6 space-y-3">
+                <a
+                  href="#top"
+                  className="inline-flex items-center gap-2.5 text-[16px] font-semibold tracking-tight text-[#F4F3EF]"
+                >
+                  <EasyMark size={22} />
+                  <span>EasyAI</span>
+                </a>
+                <p className="text-sm text-[#8B8F9A] max-w-[36ch] leading-relaxed">
+                  {t.footerNote}
+                </p>
+              </div>
+
+              <div className="md:col-span-3 space-y-3">
+                <p className="text-xs font-medium text-[#C5C7CE]">{t.footerProductLabel}</p>
+                <ul className="space-y-2 text-[13.5px] text-[#8B8F9A]">
+                  <li>
+                    <a href="#features" className="hover:text-[#F4F3EF] transition-colors">
+                      {t.nav.features}
+                    </a>
+                  </li>
+                  <li>
+                    <a href="#pricing" className="hover:text-[#F4F3EF] transition-colors">
+                      {t.nav.pricing}
+                    </a>
+                  </li>
+                  <li>
+                    <button
+                      type="button"
+                      onClick={onOpenReviews}
+                      className="hover:text-[#F4F3EF] transition-colors cursor-pointer"
+                    >
+                      {t.nav.reviews}
+                    </button>
+                  </li>
+                  <li>
+                    <a href="#download" className="hover:text-[#F4F3EF] transition-colors">
+                      {t.nav.download}
+                    </a>
+                  </li>
+                  <li>
+                    <a href="#faq" className="hover:text-[#F4F3EF] transition-colors">
+                      {t.nav.faq}
+                    </a>
+                  </li>
+                </ul>
+              </div>
+
+              <div className="md:col-span-3 space-y-3">
+                <p className="text-xs font-medium text-[#C5C7CE]">{t.footerAccountLabel}</p>
+                <ul className="space-y-2 text-[13.5px] text-[#8B8F9A]">
+                  <li>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isSignedIn && onOpenWorkspace) {
+                          onOpenWorkspace();
+                        } else {
+                          onOpenAuth('login');
+                        }
+                      }}
+                      className="hover:text-[#F4F3EF] transition-colors cursor-pointer"
+                    >
+                      {isSignedIn ? t.openWorkspace : t.login}
+                    </button>
+                  </li>
+                  {!isSignedIn && (
+                    <li>
+                      <button
+                        type="button"
+                        onClick={() => onOpenAuth('signup')}
+                        className="hover:text-[#F4F3EF] transition-colors cursor-pointer"
+                      >
+                        {t.startFree}
+                      </button>
+                    </li>
+                  )}
+                </ul>
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-6 text-xs text-[#8B8F9A]">
-              <a href="#features" className="hover:text-[#F4F3EF] transition-colors">
-                {t.nav.features}
-              </a>
-              <a href="#pricing" className="hover:text-[#F4F3EF] transition-colors">
-                {t.nav.pricing}
-              </a>
-              <a href="#download" className="hover:text-[#F4F3EF] transition-colors">
-                {t.nav.download}
-              </a>
-              <button
-                type="button"
-                onClick={() => onOpenAuth('login')}
-                className="hover:text-[#F4F3EF] transition-colors cursor-pointer"
+            <div className="pt-6 border-t border-white/[0.07] flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-xs text-[#6B7280]">
+              <div className="flex items-center gap-2.5">
+                <span>{t.copyright}</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono-tabular">easyaicode.nl</span>
+              </div>
+
+              <div
+                className="flex flex-wrap items-center gap-x-3 gap-y-1"
+                aria-label={t.switchLanguageAria}
               >
-                {t.login}
-              </button>
-              <span className="text-[#6B7280]">easyaicode.nl</span>
+                {LANGUAGE_OPTIONS.map((option) => {
+                  const isSelected = option.id === lang;
+                  return (
+                    <button
+                      key={option.id}
+                      type="button"
+                      onClick={() => handleSelectLang(option.id)}
+                      className={`font-mono-tabular transition-colors cursor-pointer ${
+                        isSelected
+                          ? 'text-[#F4F3EF] font-medium'
+                          : 'text-[#6B7280] hover:text-[#C5C7CE]'
+                      }`}
+                      title={option.label}
+                    >
+                      {option.code}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
         </footer>

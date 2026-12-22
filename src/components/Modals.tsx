@@ -79,8 +79,10 @@ import {
 import { MODEL_PRESETS, WRITING_STYLES } from './Composer';
 import { EasyMark } from './EasyMark';
 import { SettingsTabId } from './Sidebar';
-import { AUTH_COPY, AUTH_LANGUAGE_OPTIONS, AuthLang } from './authCopy';
+import { AUTH_COPY, AuthLang } from './authCopy';
 import { SliderSecurityCheck } from './SliderSecurityCheck';
+import { WorldLanguageMenu } from './WorldLanguagePicker';
+import { WorldLanguage, resolveUiLang, toPreferenceLanguage } from '../data/worldLanguages';
 
 interface DesktopExeStatus {
   loading: boolean;
@@ -2212,24 +2214,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         Preferred language for EasyAI replies
                       </p>
                     </div>
-                    <select
-                      value={preferences.language}
-                      onChange={(e) =>
+                    <WorldLanguageMenu
+                      selectedLanguage={preferences.language}
+                      uiLang={resolveUiLang(preferences.language)}
+                      ariaLabel="Interface & response language"
+                      variant="adaptive"
+                      triggerMode="labeled"
+                      onSelect={(option) =>
                         onUpdatePreferences((p) => ({
                           ...p,
-                          language: e.target.value as UserPreferences['language'],
+                          language: toPreferenceLanguage(option),
                         }))
                       }
-                      className="px-3 py-1.5 rounded-lg border border-[#1A1917]/12 dark:border-[#FFFFFF]/12 bg-white dark:bg-[#23252C] text-sm text-[#1A1917] dark:text-[#F4F3EF] focus:outline-none cursor-pointer"
-                    >
-                      {(['English', 'Nederlands', 'Español', 'Français', 'Deutsch'] as const).map(
-                        (lang) => (
-                          <option key={lang} value={lang}>
-                            {lang}
-                          </option>
-                        )
-                      )}
-                    </select>
+                    />
                   </div>
 
                   <div className="flex items-center justify-between py-3.5">
@@ -2749,7 +2746,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 interface AuthModalProps {
   initialMode: 'login' | 'signup';
   initialLanguage?: AuthLang;
+  selectedLanguage?: string;
   onLanguageChange?: (lang: AuthLang) => void;
+  onSelectWorldLanguage?: (lang: WorldLanguage) => void;
   initialResetToken?: string | null;
   onClearResetToken?: () => void;
   onClose?: () => void;
@@ -2762,15 +2761,18 @@ type SignupStage = 'form' | 'verify-code';
 export const AuthModal: React.FC<AuthModalProps> = ({
   initialMode,
   initialLanguage = 'en',
+  selectedLanguage,
   onLanguageChange,
+  onSelectWorldLanguage,
   initialResetToken,
   onClearResetToken,
   onClose,
   onSuccess,
 }) => {
-  const [lang, setLang] = useState<AuthLang>(initialLanguage);
-  const [langMenuOpen, setLangMenuOpen] = useState(false);
-  const langMenuRef = useRef<HTMLDivElement | null>(null);
+  const [selectedLangValue, setSelectedLangValue] = useState<string>(
+    selectedLanguage ?? initialLanguage
+  );
+  const lang: AuthLang = resolveUiLang(selectedLangValue);
   const [mode, setMode] = useState<'login' | 'signup' | 'reset'>(() =>
     initialResetToken ? 'reset' : initialMode
   );
@@ -2812,35 +2814,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const savedAccounts = useMemo(() => getSavedLocalAccounts(), [mode]);
 
   useEffect(() => {
-    setLang(initialLanguage);
-  }, [initialLanguage]);
-
-  useEffect(() => {
-    if (!langMenuOpen) return;
-    const handleClickOutside = (e: MouseEvent) => {
-      if (langMenuRef.current && !langMenuRef.current.contains(e.target as Node)) {
-        setLangMenuOpen(false);
-      }
-    };
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setLangMenuOpen(false);
-    };
-    document.addEventListener('mousedown', handleClickOutside);
-    window.addEventListener('keydown', handleKey);
-    return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
-      window.removeEventListener('keydown', handleKey);
-    };
-  }, [langMenuOpen]);
+    setSelectedLangValue(selectedLanguage ?? initialLanguage);
+  }, [selectedLanguage, initialLanguage]);
 
   useEffect(() => {
     if (!onClose) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !langMenuOpen) onClose();
+      if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose, langMenuOpen]);
+  }, [onClose]);
 
   useEffect(() => {
     if (initialResetToken) {
@@ -3034,10 +3018,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   };
 
   const t = AUTH_COPY[lang];
-  const handleSelectLang = (next: AuthLang) => {
-    setLang(next);
-    setLangMenuOpen(false);
-    onLanguageChange?.(next);
+  const handleSelectWorldLang = (option: WorldLanguage) => {
+    setSelectedLangValue(option.code);
+    onSelectWorldLanguage?.(option);
+    onLanguageChange?.(option.uiLang);
   };
 
   const passwordStrength = useMemo(() => {
@@ -3217,68 +3201,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               )}
             </div>
 
-            {/* 5-Language Dropdown Switcher */}
-            <div ref={langMenuRef} className="relative shrink-0">
-              <button
-                type="button"
-                onClick={() => setLangMenuOpen((v) => !v)}
-                className={`inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                  langMenuOpen
-                    ? 'border-white/[0.18] bg-white/[0.07] text-[#F4F3EF]'
-                    : 'border-white/[0.08] bg-white/[0.02] text-[#9CA3AF] hover:text-[#F4F3EF] hover:border-white/[0.15] hover:bg-white/[0.05]'
-                }`}
-                aria-label={t.switchLanguageAria}
-                aria-expanded={langMenuOpen}
-                aria-haspopup="listbox"
-              >
-                <Globe className="w-3.5 h-3.5" />
-                <span>{lang.toUpperCase()}</span>
-                <ChevronDown
-                  className={`w-3.5 h-3.5 transition-transform duration-200 ${
-                    langMenuOpen ? 'rotate-180' : ''
-                  }`}
-                />
-              </button>
-
-              <AnimatePresence>
-                {langMenuOpen && (
-                  <motion.div
-                    role="listbox"
-                    aria-label={t.switchLanguageAria}
-                    initial={{ opacity: 0, y: 6, scale: 0.97 }}
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, y: 4, scale: 0.97 }}
-                    transition={{ duration: 0.16, ease: authEase }}
-                    className="absolute right-0 mt-2 w-44 rounded-xl border border-white/[0.12] bg-[#16181D] p-1.5 shadow-[0_18px_44px_-16px_rgba(0,0,0,0.9)] z-50"
-                  >
-                    {AUTH_LANGUAGE_OPTIONS.map((option) => {
-                      const isSelected = option.id === lang;
-                      return (
-                        <button
-                          key={option.id}
-                          type="button"
-                          role="option"
-                          aria-selected={isSelected}
-                          onClick={() => handleSelectLang(option.id)}
-                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition-colors cursor-pointer ${
-                            isSelected
-                              ? 'bg-[#2563EB]/15 text-[#F4F3EF]'
-                              : 'text-[#C5C7CE] hover:bg-white/[0.06] hover:text-[#F4F3EF]'
-                          }`}
-                        >
-                          <span className="flex items-center gap-2">
-                            <span className="font-mono-tabular text-[10.5px] text-[#8B8F9A] w-5 text-left">
-                              {option.code}
-                            </span>
-                            <span className="font-medium">{option.label}</span>
-                          </span>
-                          {isSelected && <Check className="w-3.5 h-3.5 text-[#60A5FA]" />}
-                        </button>
-                      );
-                    })}
-                  </motion.div>
-                )}
-              </AnimatePresence>
+            {/* Searchable World Language Dropdown Switcher */}
+            <div className="shrink-0">
+              <WorldLanguageMenu
+                selectedLanguage={selectedLangValue}
+                uiLang={lang}
+                ariaLabel={t.switchLanguageAria}
+                onSelect={handleSelectWorldLang}
+              />
             </div>
           </div>
 

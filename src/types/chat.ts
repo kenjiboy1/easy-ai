@@ -128,7 +128,7 @@ export interface PluginConfig {
 
 export interface UserPreferences {
   theme: 'light' | 'dark';
-  language: 'English' | 'Nederlands' | 'Español' | 'Français' | 'Deutsch';
+  language: string;
   userName: string;
   callMeName: string;
   personalizedGreetings: boolean;

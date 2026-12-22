@@ -13,6 +13,7 @@ import { Composer, MODEL_PRESETS } from './components/Composer';
 import { EasyMark, getTimeGreeting } from './components/EasyMark';
 import { LandingPage } from './components/LandingPage';
 import { ReviewsPage } from './components/ReviewsPage';
+import { resolveUiLang, toPreferenceLanguage } from './data/worldLanguages';
 import { MessageItem } from './components/MessageItem';
 import {
   ArtifactsLibraryModal,
@@ -1100,21 +1101,7 @@ export default function App() {
     : undefined;
 
   if (!account || viewingHome || viewingReviews) {
-    const landingLangMap: Record<UserPreferences['language'], 'en' | 'nl' | 'de' | 'fr' | 'es'> = {
-      English: 'en',
-      Nederlands: 'nl',
-      Deutsch: 'de',
-      'Français': 'fr',
-      'Español': 'es',
-    };
-    const prefLangMap: Record<'en' | 'nl' | 'de' | 'fr' | 'es', UserPreferences['language']> = {
-      en: 'English',
-      nl: 'Nederlands',
-      de: 'Deutsch',
-      fr: 'Français',
-      es: 'Español',
-    };
-    const landingLang = landingLangMap[preferences.language] ?? 'en';
+    const landingLang = resolveUiLang(preferences.language);
 
     const resetReviewsPath = () => {
       try {
@@ -1168,15 +1155,16 @@ export default function App() {
         {viewingReviews ? (
           <ReviewsPage
             initialLanguage={landingLang}
+            selectedLanguage={preferences.language}
             isSignedIn={Boolean(account)}
             authorName={account?.name ?? ''}
             authorEmail={account?.email ?? ''}
             autoOpenComposer={autoOpenReviewComposer}
             onComposerOpened={() => setAutoOpenReviewComposer(false)}
-            onLanguageChange={(nextLang) =>
+            onSelectWorldLanguage={(nextLang) =>
               setPreferences((p) => ({
                 ...p,
-                language: prefLangMap[nextLang],
+                language: toPreferenceLanguage(nextLang),
               }))
             }
             onBackHome={handleBackHome}
@@ -1189,11 +1177,12 @@ export default function App() {
         ) : (
           <LandingPage
             initialLanguage={landingLang}
+            selectedLanguage={preferences.language}
             isSignedIn={Boolean(account)}
-            onLanguageChange={(nextLang) =>
+            onSelectWorldLanguage={(nextLang) =>
               setPreferences((p) => ({
                 ...p,
-                language: prefLangMap[nextLang],
+                language: toPreferenceLanguage(nextLang),
               }))
             }
             onOpenAuth={(mode) => {
@@ -1224,10 +1213,11 @@ export default function App() {
               key="landing-auth-modal"
               initialMode={authModalMode ?? 'login'}
               initialLanguage={landingLang}
-              onLanguageChange={(nextLang) =>
+              selectedLanguage={preferences.language}
+              onSelectWorldLanguage={(nextLang) =>
                 setPreferences((p) => ({
                   ...p,
-                  language: prefLangMap[nextLang],
+                  language: toPreferenceLanguage(nextLang),
                 }))
               }
               initialResetToken={urlResetToken}
@@ -1671,30 +1661,12 @@ export default function App() {
           <AuthModal
             key="app-auth-modal"
             initialMode={authModalMode ?? 'login'}
-            initialLanguage={
-              preferences.language === 'Nederlands'
-                ? 'nl'
-                : preferences.language === 'Deutsch'
-                  ? 'de'
-                  : preferences.language === 'Français'
-                    ? 'fr'
-                    : preferences.language === 'Español'
-                      ? 'es'
-                      : 'en'
-            }
-            onLanguageChange={(nextLang) =>
+            initialLanguage={resolveUiLang(preferences.language)}
+            selectedLanguage={preferences.language}
+            onSelectWorldLanguage={(nextLang) =>
               setPreferences((p) => ({
                 ...p,
-                language:
-                  nextLang === 'nl'
-                    ? 'Nederlands'
-                    : nextLang === 'de'
-                      ? 'Deutsch'
-                      : nextLang === 'fr'
-                        ? 'Français'
-                        : nextLang === 'es'
-                          ? 'Español'
-                          : 'English',
+                language: toPreferenceLanguage(nextLang),
               }))
             }
             initialResetToken={urlResetToken}

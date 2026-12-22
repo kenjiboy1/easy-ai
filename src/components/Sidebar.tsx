@@ -27,6 +27,8 @@ import {
 import { Conversation, Project, UsageStats, UserAccount, UserPreferences } from '../types/chat';
 import { getAccountTokenLimit, getRoleLabel, isOwnerAccount, PLAN_CATALOG } from '../utils/storage';
 import { EasyMark } from './EasyMark';
+import { WorldLanguageList } from './WorldLanguagePicker';
+import { findWorldLanguage, resolveUiLang, toPreferenceLanguage } from '../data/worldLanguages';
 
 export type SettingsTabId =
   | 'account'
@@ -69,14 +71,6 @@ interface SidebarProps {
   onChangeLanguage: (lang: UserPreferences['language']) => void;
   onToggleTheme: () => void;
 }
-
-const LANGUAGES: UserPreferences['language'][] = [
-  'English',
-  'Nederlands',
-  'Español',
-  'Français',
-  'Deutsch',
-];
 
 function getDateBucket(timestamp: number): 'Today' | 'Yesterday' | 'Previous 7 days' | 'Earlier' {
   const now = new Date();
@@ -567,29 +561,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   <Globe className="w-4 h-4 text-[#6E6A63] dark:text-[#9CA3AF]" />
                   <span>Language</span>
                 </span>
-                <span className="text-xs text-[#6E6A63] dark:text-[#9CA3AF]">
-                  {preferences.language}
+                <span className="text-xs text-[#6E6A63] dark:text-[#9CA3AF] truncate max-w-[110px]">
+                  {findWorldLanguage(preferences.language).nativeName}
                 </span>
               </button>
 
               {languageMenuOpen && (
-                <div className="mx-2 my-1 rounded-lg border border-[#1A1917]/10 dark:border-[#FFFFFF]/10 bg-[#FAF9F5] dark:bg-[#16181D] py-1">
-                  {LANGUAGES.map((lang) => (
-                    <button
-                      key={lang}
-                      type="button"
-                      onClick={() => {
-                        onChangeLanguage(lang);
-                        setLanguageMenuOpen(false);
-                      }}
-                      className="w-full flex items-center justify-between px-3 py-1.5 text-xs text-[#1A1917] dark:text-[#F4F3EF] hover:bg-[#1A1917]/5 dark:hover:bg-[#FFFFFF]/8 cursor-pointer"
-                    >
-                      <span>{lang}</span>
-                      {preferences.language === lang && (
-                        <Check className="w-3.5 h-3.5 text-[#2563EB] dark:text-[#38BDF8]" />
-                      )}
-                    </button>
-                  ))}
+                <div className="mx-2 my-1 rounded-lg border border-[#1A1917]/10 dark:border-[#FFFFFF]/10 bg-[#FAF9F5] dark:bg-[#16181D] overflow-hidden">
+                  <WorldLanguageList
+                    selectedLanguage={preferences.language}
+                    uiLang={resolveUiLang(preferences.language)}
+                    variant="adaptive"
+                    autoFocus
+                    maxHeightClass="max-h-56"
+                    onSelect={(option) => {
+                      onChangeLanguage(toPreferenceLanguage(option));
+                      setLanguageMenuOpen(false);
+                    }}
+                  />
                 </div>
               )}
             </div>

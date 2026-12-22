@@ -31,6 +31,8 @@ import {
 import { EasyMark } from './EasyMark';
 import { PLAN_CATALOG } from '../utils/storage';
 import { SubscriptionPlanId } from '../types/chat';
+import { WorldLanguageList, WorldLanguageMenu } from './WorldLanguagePicker';
+import { WorldLanguage, resolveUiLang } from '../data/worldLanguages';
 
 export type LandingLang = 'en' | 'nl' | 'de' | 'fr' | 'es';
 type PreviewTab = 'artifact' | 'search' | 'reasoning';
@@ -39,8 +41,10 @@ type NavSection = 'features' | 'pricing' | 'reviews' | 'download' | 'faq';
 
 interface LandingPageProps {
   initialLanguage?: LandingLang;
+  selectedLanguage?: string;
   isSignedIn?: boolean;
   onLanguageChange?: (lang: LandingLang) => void;
+  onSelectWorldLanguage?: (lang: WorldLanguage) => void;
   onOpenAuth: (mode: 'login' | 'signup') => void;
   onOpenWorkspace?: () => void;
   onOpenReviews: () => void;
@@ -56,14 +60,6 @@ interface DesktopInfo {
 }
 
 const EASE_OUT_EXPO: [number, number, number, number] = [0.16, 1, 0.3, 1];
-
-const LANGUAGE_OPTIONS: Array<{ id: LandingLang; code: string; label: string }> = [
-  { id: 'en', code: 'EN', label: 'English' },
-  { id: 'nl', code: 'NL', label: 'Nederlands' },
-  { id: 'de', code: 'DE', label: 'Deutsch' },
-  { id: 'fr', code: 'FR', label: 'Français' },
-  { id: 'es', code: 'ES', label: 'Español' },
-];
 
 const FEATURE_ICONS = [BrainCircuit, Layers, Globe, FolderKanban] as const;
 const EXAMPLE_ICONS = [PenLine, Code2, Search] as const;
@@ -1186,17 +1182,20 @@ const COPY: Record<LandingLang, LandingCopy> = {
 
 export const LandingPage: React.FC<LandingPageProps> = ({
   initialLanguage = 'en',
+  selectedLanguage,
   isSignedIn = false,
   onLanguageChange,
+  onSelectWorldLanguage,
   onOpenAuth,
   onOpenWorkspace,
   onOpenReviews,
   onSubmitPrompt,
   onOpenDownloads,
 }) => {
-  const [lang, setLang] = useState<LandingLang>(initialLanguage);
-  const [langMenuOpen, setLangMenuOpen] = useState(false);
-  const langMenuRef = useRef<HTMLDivElement | null>(null);
+  const [selectedLangValue, setSelectedLangValue] = useState<string>(
+    selectedLanguage ?? initialLanguage
+  );
+  const lang: LandingLang = resolveUiLang(selectedLangValue);
   const [prompt, setPrompt] = useState('');
   const promptInputRef = useRef<HTMLInputElement | null>(null);
   const [previewTab, setPreviewTab] = useState<PreviewTab>('artifact');
@@ -1224,26 +1223,8 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   });
 
   useEffect(() => {
-    setLang(initialLanguage);
-  }, [initialLanguage]);
-
-  useEffect(() => {
-    if (!langMenuOpen) return;
-    const handleClickOutside = (e: MouseEvent) => {
-      if (langMenuRef.current && !langMenuRef.current.contains(e.target as Node)) {
-        setLangMenuOpen(false);
-      }
-    };
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setLangMenuOpen(false);
-    };
-    document.addEventListener('mousedown', handleClickOutside);
-    window.addEventListener('keydown', handleKey);
-    return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
-      window.removeEventListener('keydown', handleKey);
-    };
-  }, [langMenuOpen]);
+    setSelectedLangValue(selectedLanguage ?? initialLanguage);
+  }, [selectedLanguage, initialLanguage]);
 
   useEffect(() => {
     const onScroll = () => {
@@ -1296,10 +1277,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
   const t = COPY[lang];
 
-  const handleSelectLang = (next: LandingLang) => {
-    setLang(next);
-    setLangMenuOpen(false);
-    onLanguageChange?.(next);
+  const handleSelectWorldLang = (option: WorldLanguage) => {
+    setSelectedLangValue(option.code);
+    onSelectWorldLanguage?.(option);
+    onLanguageChange?.(option.uiLang);
   };
 
   const handlePrimaryAction = () => {
@@ -1429,70 +1410,14 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 })}
               </nav>
 
-              {/* Right: Clean balanced action controls + 5-language picker */}
+              {/* Right: Clean balanced action controls + searchable world language picker */}
               <div className="hidden md:flex items-center gap-2 shrink-0">
-                <div ref={langMenuRef} className="relative">
-                  <button
-                    type="button"
-                    onClick={() => setLangMenuOpen((v) => !v)}
-                    className={`inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      langMenuOpen
-                        ? 'border-white/[0.18] bg-white/[0.07] text-[#F4F3EF]'
-                        : 'border-white/[0.08] bg-white/[0.02] text-[#9CA3AF] hover:text-[#F4F3EF] hover:border-white/[0.15] hover:bg-white/[0.05]'
-                    }`}
-                    aria-label={t.switchLanguageAria}
-                    aria-expanded={langMenuOpen}
-                    aria-haspopup="listbox"
-                  >
-                    <Globe className="w-3.5 h-3.5" />
-                    <span>{lang.toUpperCase()}</span>
-                    <ChevronDown
-                      className={`w-3.5 h-3.5 transition-transform duration-200 ${
-                        langMenuOpen ? 'rotate-180' : ''
-                      }`}
-                    />
-                  </button>
-
-                  <AnimatePresence>
-                    {langMenuOpen && (
-                      <motion.div
-                        role="listbox"
-                        aria-label={t.switchLanguageAria}
-                        initial={{ opacity: 0, y: 6, scale: 0.97 }}
-                        animate={{ opacity: 1, y: 0, scale: 1 }}
-                        exit={{ opacity: 0, y: 4, scale: 0.97 }}
-                        transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
-                        className="absolute right-0 mt-2 w-44 rounded-xl border border-white/[0.12] bg-[#16181D] p-1.5 shadow-[0_18px_44px_-16px_rgba(0,0,0,0.9)] z-50"
-                      >
-                        {LANGUAGE_OPTIONS.map((option) => {
-                          const isSelected = option.id === lang;
-                          return (
-                            <button
-                              key={option.id}
-                              type="button"
-                              role="option"
-                              aria-selected={isSelected}
-                              onClick={() => handleSelectLang(option.id)}
-                              className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition-colors cursor-pointer ${
-                                isSelected
-                                  ? 'bg-[#2563EB]/15 text-[#F4F3EF]'
-                                  : 'text-[#C5C7CE] hover:bg-white/[0.06] hover:text-[#F4F3EF]'
-                              }`}
-                            >
-                              <span className="flex items-center gap-2">
-                                <span className="font-mono-tabular text-[10.5px] text-[#8B8F9A] w-5 text-left">
-                                  {option.code}
-                                </span>
-                                <span className="font-medium">{option.label}</span>
-                              </span>
-                              {isSelected && <Check className="w-3.5 h-3.5 text-[#60A5FA]" />}
-                            </button>
-                          );
-                        })}
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
-                </div>
+                <WorldLanguageMenu
+                  selectedLanguage={selectedLangValue}
+                  uiLang={lang}
+                  ariaLabel={t.switchLanguageAria}
+                  onSelect={handleSelectWorldLang}
+                />
 
 
                 {isSignedIn && onOpenWorkspace ? (
@@ -1631,25 +1556,16 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     </div>
 
                     <div className="pt-3 border-t border-white/[0.08] space-y-2.5">
-                      <div className="grid grid-cols-5 gap-1.5">
-                        {LANGUAGE_OPTIONS.map((option) => {
-                          const isSelected = option.id === lang;
-                          return (
-                            <button
-                              key={option.id}
-                              type="button"
-                              onClick={() => handleSelectLang(option.id)}
-                              className={`h-8 rounded-lg text-[11px] font-mono-tabular font-medium border transition-colors cursor-pointer ${
-                                isSelected
-                                  ? 'border-[#2563EB]/60 bg-[#2563EB]/15 text-[#F4F3EF]'
-                                  : 'border-white/[0.08] bg-white/[0.02] text-[#9CA3AF]'
-                              }`}
-                              title={option.label}
-                            >
-                              {option.code}
-                            </button>
-                          );
-                        })}
+                      <div className="rounded-xl border border-white/[0.08] bg-[#111317] overflow-hidden">
+                        <WorldLanguageList
+                          selectedLanguage={selectedLangValue}
+                          uiLang={lang}
+                          maxHeightClass="max-h-52"
+                          onSelect={(option) => {
+                            handleSelectWorldLang(option);
+                            setMobileMenuOpen(false);
+                          }}
+                        />
                       </div>
 
                       <div className="flex items-center gap-2">
@@ -2777,29 +2693,14 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 <span className="font-mono-tabular">easyaicode.nl</span>
               </div>
 
-              <div
-                className="flex flex-wrap items-center gap-x-3 gap-y-1"
-                aria-label={t.switchLanguageAria}
-              >
-                {LANGUAGE_OPTIONS.map((option) => {
-                  const isSelected = option.id === lang;
-                  return (
-                    <button
-                      key={option.id}
-                      type="button"
-                      onClick={() => handleSelectLang(option.id)}
-                      className={`font-mono-tabular transition-colors cursor-pointer ${
-                        isSelected
-                          ? 'text-[#F4F3EF] font-medium'
-                          : 'text-[#6B7280] hover:text-[#C5C7CE]'
-                      }`}
-                      title={option.label}
-                    >
-                      {option.code}
-                    </button>
-                  );
-                })}
-              </div>
+              <WorldLanguageMenu
+                selectedLanguage={selectedLangValue}
+                uiLang={lang}
+                ariaLabel={t.switchLanguageAria}
+                onSelect={handleSelectWorldLang}
+                triggerMode="footer"
+                dropUp
+              />
             </div>
           </div>
         </footer>

@@ -1,11 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import {
   ArrowLeft,
   ArrowRight,
-  Check,
-  ChevronDown,
-  Globe,
   Menu,
   Star,
   Trash2,
@@ -13,15 +10,19 @@ import {
 } from 'lucide-react';
 import { EasyMark } from './EasyMark';
 import { LandingLang } from './LandingPage';
+import { WorldLanguageList, WorldLanguageMenu } from './WorldLanguagePicker';
+import { WorldLanguage, findWorldLanguage, resolveUiLang } from '../data/worldLanguages';
 
 interface ReviewsPageProps {
   initialLanguage?: LandingLang;
+  selectedLanguage?: string;
   isSignedIn?: boolean;
   authorName?: string;
   authorEmail?: string;
   autoOpenComposer?: boolean;
   onComposerOpened?: () => void;
   onLanguageChange?: (lang: LandingLang) => void;
+  onSelectWorldLanguage?: (lang: WorldLanguage) => void;
   onBackHome: (sectionId?: 'features' | 'pricing' | 'download' | 'faq') => void;
   onOpenAuth: (mode: 'login' | 'signup', forReview?: boolean) => void;
   onOpenWorkspace?: () => void;
@@ -39,14 +40,6 @@ interface SavedReview {
 
 const REVIEWS_STORAGE_KEY = 'easyai_reviews_v1';
 const EASE_OUT_EXPO: [number, number, number, number] = [0.16, 1, 0.3, 1];
-
-const LANGUAGE_OPTIONS: Array<{ id: LandingLang; code: string; label: string }> = [
-  { id: 'en', code: 'EN', label: 'English' },
-  { id: 'nl', code: 'NL', label: 'Nederlands' },
-  { id: 'de', code: 'DE', label: 'Deutsch' },
-  { id: 'fr', code: 'FR', label: 'Français' },
-  { id: 'es', code: 'ES', label: 'Español' },
-];
 
 interface ReviewsCopy {
   nav: { features: string; pricing: string; reviews: string; download: string; faq: string };
@@ -270,19 +263,22 @@ const REVIEWS_COPY: Record<LandingLang, ReviewsCopy> = {
 
 export const ReviewsPage: React.FC<ReviewsPageProps> = ({
   initialLanguage = 'en',
+  selectedLanguage,
   isSignedIn = false,
   authorName = '',
   authorEmail = '',
   autoOpenComposer = false,
   onComposerOpened,
   onLanguageChange,
+  onSelectWorldLanguage,
   onBackHome,
   onOpenAuth,
   onOpenWorkspace,
 }) => {
-  const [lang, setLang] = useState<LandingLang>(initialLanguage);
-  const [langMenuOpen, setLangMenuOpen] = useState(false);
-  const langMenuRef = useRef<HTMLDivElement | null>(null);
+  const [selectedLangValue, setSelectedLangValue] = useState<string>(
+    selectedLanguage ?? initialLanguage
+  );
+  const lang: LandingLang = resolveUiLang(selectedLangValue);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
 
@@ -305,8 +301,8 @@ export const ReviewsPage: React.FC<ReviewsPageProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    setLang(initialLanguage);
-  }, [initialLanguage]);
+    setSelectedLangValue(selectedLanguage ?? initialLanguage);
+  }, [selectedLanguage, initialLanguage]);
 
   useEffect(() => {
     if (isSignedIn) {
@@ -342,30 +338,12 @@ export const ReviewsPage: React.FC<ReviewsPageProps> = ({
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
 
-  useEffect(() => {
-    if (!langMenuOpen) return;
-    const handleClickOutside = (e: MouseEvent) => {
-      if (langMenuRef.current && !langMenuRef.current.contains(e.target as Node)) {
-        setLangMenuOpen(false);
-      }
-    };
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setLangMenuOpen(false);
-    };
-    document.addEventListener('mousedown', handleClickOutside);
-    window.addEventListener('keydown', handleKey);
-    return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
-      window.removeEventListener('keydown', handleKey);
-    };
-  }, [langMenuOpen]);
-
   const t = REVIEWS_COPY[lang];
 
-  const handleSelectLang = (next: LandingLang) => {
-    setLang(next);
-    setLangMenuOpen(false);
-    onLanguageChange?.(next);
+  const handleSelectWorldLang = (option: WorldLanguage) => {
+    setSelectedLangValue(option.code);
+    onSelectWorldLanguage?.(option);
+    onLanguageChange?.(option.uiLang);
   };
 
   const persistReviews = (next: SavedReview[]) => {
@@ -508,68 +486,12 @@ export const ReviewsPage: React.FC<ReviewsPageProps> = ({
               </nav>
 
               <div className="hidden md:flex items-center gap-2 shrink-0">
-                <div ref={langMenuRef} className="relative">
-                  <button
-                    type="button"
-                    onClick={() => setLangMenuOpen((v) => !v)}
-                    className={`inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      langMenuOpen
-                        ? 'border-white/[0.18] bg-white/[0.07] text-[#F4F3EF]'
-                        : 'border-white/[0.08] bg-white/[0.02] text-[#9CA3AF] hover:text-[#F4F3EF] hover:border-white/[0.15] hover:bg-white/[0.05]'
-                    }`}
-                    aria-label={t.switchLanguageAria}
-                    aria-expanded={langMenuOpen}
-                    aria-haspopup="listbox"
-                  >
-                    <Globe className="w-3.5 h-3.5" />
-                    <span>{lang.toUpperCase()}</span>
-                    <ChevronDown
-                      className={`w-3.5 h-3.5 transition-transform duration-200 ${
-                        langMenuOpen ? 'rotate-180' : ''
-                      }`}
-                    />
-                  </button>
-
-                  <AnimatePresence>
-                    {langMenuOpen && (
-                      <motion.div
-                        role="listbox"
-                        aria-label={t.switchLanguageAria}
-                        initial={{ opacity: 0, y: 6, scale: 0.97 }}
-                        animate={{ opacity: 1, y: 0, scale: 1 }}
-                        exit={{ opacity: 0, y: 4, scale: 0.97 }}
-                        transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
-                        className="absolute right-0 mt-2 w-44 rounded-xl border border-white/[0.12] bg-[#16181D] p-1.5 shadow-[0_18px_44px_-16px_rgba(0,0,0,0.9)] z-50"
-                      >
-                        {LANGUAGE_OPTIONS.map((option) => {
-                          const isSelected = option.id === lang;
-                          return (
-                            <button
-                              key={option.id}
-                              type="button"
-                              role="option"
-                              aria-selected={isSelected}
-                              onClick={() => handleSelectLang(option.id)}
-                              className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition-colors cursor-pointer ${
-                                isSelected
-                                  ? 'bg-[#2563EB]/15 text-[#F4F3EF]'
-                                  : 'text-[#C5C7CE] hover:bg-white/[0.06] hover:text-[#F4F3EF]'
-                              }`}
-                            >
-                              <span className="flex items-center gap-2">
-                                <span className="font-mono-tabular text-[10.5px] text-[#8B8F9A] w-5 text-left">
-                                  {option.code}
-                                </span>
-                                <span className="font-medium">{option.label}</span>
-                              </span>
-                              {isSelected && <Check className="w-3.5 h-3.5 text-[#60A5FA]" />}
-                            </button>
-                          );
-                        })}
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
-                </div>
+                <WorldLanguageMenu
+                  selectedLanguage={selectedLangValue}
+                  uiLang={lang}
+                  ariaLabel={t.switchLanguageAria}
+                  onSelect={handleSelectWorldLang}
+                />
 
                 {isSignedIn && onOpenWorkspace ? (
                   <button
@@ -641,6 +563,20 @@ export const ReviewsPage: React.FC<ReviewsPageProps> = ({
                           {item.label}
                         </button>
                       ))}
+                    </div>
+
+                    <div className="pt-3 border-t border-white/[0.08]">
+                      <div className="rounded-xl border border-white/[0.08] bg-[#111317] overflow-hidden">
+                        <WorldLanguageList
+                          selectedLanguage={selectedLangValue}
+                          uiLang={lang}
+                          maxHeightClass="max-h-52"
+                          onSelect={(option) => {
+                            handleSelectWorldLang(option);
+                            setMobileMenuOpen(false);
+                          }}
+                        />
+                      </div>
                     </div>
                   </div>
                 </motion.div>
@@ -1053,29 +989,14 @@ export const ReviewsPage: React.FC<ReviewsPageProps> = ({
                 <span className="font-mono-tabular">easyaicode.nl</span>
               </div>
 
-              <div
-                className="flex flex-wrap items-center gap-x-3 gap-y-1"
-                aria-label={t.switchLanguageAria}
-              >
-                {LANGUAGE_OPTIONS.map((option) => {
-                  const isSelected = option.id === lang;
-                  return (
-                    <button
-                      key={option.id}
-                      type="button"
-                      onClick={() => handleSelectLang(option.id)}
-                      className={`font-mono-tabular transition-colors cursor-pointer ${
-                        isSelected
-                          ? 'text-[#F4F3EF] font-medium'
-                          : 'text-[#6B7280] hover:text-[#C5C7CE]'
-                      }`}
-                      title={option.label}
-                    >
-                      {option.code}
-                    </button>
-                  );
-                })}
-              </div>
+              <WorldLanguageMenu
+                selectedLanguage={findWorldLanguage(selectedLangValue).code}
+                uiLang={lang}
+                ariaLabel={t.switchLanguageAria}
+                onSelect={handleSelectWorldLang}
+                triggerMode="footer"
+                dropUp
+              />
             </div>
           </div>
         </footer>
